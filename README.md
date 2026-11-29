@@ -413,6 +413,16 @@ curl -X POST "http://localhost:18610/v1/images/edits" \
   }
   ```
 
+- **第三步：取回成片（OpenAI Videos 兼容）**
+  ```bash
+  curl -L "http://localhost:18610/v1/videos/task_xyz789/content" \
+    -H "Authorization: Bearer m2a_your_secret_key" -o out.mp4
+  ```
+  返回 `video/mp4` 文件流，支持 `HEAD` 与 `Range`（可边下边播）。OpenAI Videos 客户端、
+  New API / One API 这类网关在拿不到上游直链时会退回请求这个地址；有这个路由之后网关
+  可以直接代理成片，不会再把结果地址写成它自己的 `/content`（那会形成代理回环，取片恒
+  返回 `410 Artifact content is no longer available`）。
+
 ---
 
 ## 🎞️ 参考素材：图片 / 视频 / 音频 / 文档
