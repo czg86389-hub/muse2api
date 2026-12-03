@@ -1,0 +1,101 @@
+  <!-- ==================== 账号池 ==================== -->
+  <section class="tab active" id="tab-pool">
+    <div class="page-head">
+      <div class="page-head-ic" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+      </div>
+      <div>
+        <h1>账号池</h1>
+        <p class="page-sub">管理 Muse 账号、Cookie、额度与运行状态。</p>
+      </div>
+    </div>
+
+    <div class="warnbar" id="expWarn" style="display:none">
+      <span id="expWarnText"></span>
+      <button class="ghost mini" onclick="goTab('cookie')">去重新登录</button>
+    </div>
+
+    <div class="stats">
+      <div class="stat b">
+        <div class="stat-ic" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+        </div>
+        <div class="stat-body"><div class="k">账号总数</div><div class="v" id="sTotal">0</div></div>
+      </div>
+      <div class="stat g">
+        <div class="stat-ic" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+        </div>
+        <div class="stat-body"><div class="k">可用</div><div class="v" id="sOk">0</div></div>
+      </div>
+      <div class="stat r">
+        <div class="stat-ic" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </div>
+        <div class="stat-body"><div class="k">异常</div><div class="v" id="sBad">0</div></div>
+      </div>
+      <div class="stat y">
+        <div class="stat-ic" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>
+        </div>
+        <div class="stat-body"><div class="k">已禁用</div><div class="v" id="sDis">0</div></div>
+      </div>
+      <div class="stat p">
+        <div class="stat-ic" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>
+        </div>
+        <div class="stat-body"><div class="k">媒体文件</div><div class="v" id="sMedia">0</div></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>
+        <svg class="h-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="12" y1="8" x2="12" y2="16"/><line x1="8" y1="12" x2="16" y2="12"/></svg>
+        添加账号 <span class="tag">支持批量</span>
+      </h3>
+      <div class="hint" data-i18n="add-account-hint">
+        从浏览器复制 <b>muse.ai</b> 的 Cookie 字符串粘贴进来即可。必要 cookie：
+        <code>hatch_sess</code>。<code>hatch_vml</code> 为可选工作区令牌，缺少时不阻止导入。
+        批量导入时每行一个账号，格式 <code>标签 | cookie串</code>（标签可省略）。
+      </div>
+      <div class="add-acc-grid">
+        <div class="add-acc-cookie">
+          <label>Cookie 字符串</label>
+          <textarea id="newCookie" rows="3" placeholder="hatch_sess=...; hatch_vml=...&#10;或批量：&#10;acc-01 | hatch_sess=...; hatch_vml=...&#10;acc-02 | hatch_sess=...; hatch_vml=..."></textarea>
+        </div>
+        <div class="add-acc-side">
+          <div>
+            <label>账号标签（单条导入用）</label>
+            <input type="text" id="newLabel" placeholder="例如 muse-main">
+          </div>
+          <div class="add-acc-actions">
+            <button class="primary-lg" onclick="addAccount(false)">导入账号</button>
+            <button class="ghost" onclick="document.getElementById('newCookie').value='';">清空</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-bar">
+        <div class="card-bar-left">
+          <h3 style="margin:0">
+            <svg class="h-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+            账号列表 <span class="tag" id="poolCount">0</span>
+          </h3>
+          <span class="badge ok" id="keepaliveBadge" style="font-size:11px">● 自动保活轮转中 (30m)</span>
+        </div>
+        <div class="card-bar-right">
+          <button class="secondary" id="btnKeepaliveAll" onclick="keepaliveAll()" style="font-size:12px;padding:6px 14px">⚡ 一键保活所有账号</button>
+        </div>
+      </div>
+      <div class="hint" data-i18n="keepalive-hint">系统已开启<b>后台每 30 分钟静默保活</b>与<b>多账号公平轮转（LRU）</b>；「测试」会真实打开 muse.ai 验证会话。</div>
+      <div class="tblwrap"><table>
+        <thead><tr>
+          <th>标签</th><th>账号 ID</th><th>状态</th><th>有效期</th><th>额度</th><th data-i18n="col-enabled">启用</th><th>Cookie</th>
+          <th>最后使用</th><th>备注</th><th>操作</th>
+        </tr></thead>
+        <tbody id="poolBody"><tr><td colspan="10" class="empty">加载中…</td></tr></tbody>
+      </table></div>
+    </div>
+  </section>
