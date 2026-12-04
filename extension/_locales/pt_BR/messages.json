@@ -1,0 +1,10 @@
+{
+  "extName": {
+    "message": "Importação de Cookies do Muse2API",
+    "description": "Nome da extensão"
+  },
+  "extDesc": {
+    "message": "Conecte sua conta Muse ao serviço Muse2API pelo Estúdio, sem informar a chave principal.",
+    "description": "Descrição da extensão"
+  }
+}

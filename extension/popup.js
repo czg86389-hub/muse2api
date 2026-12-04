@@ -12,12 +12,13 @@ const STORE = 'muse2api_ext_cfg';
 const ESSENTIAL = ['hatch_sess'];
 
 /* ================= 界面语言 / UI language =================
- * 中文是源语言；英文通过下面的词典替换。
- * 新增中文文案时，请在 I18N_EN（整句，可含 {name} 占位符）或 I18N_EN_PATTERNS（服务端返回的含变量文案）里补上英文。 */
+ * 中文是源语言；葡语、英语通过下面的词典替换。
+ * 新增中文文案时，请在 I18N_PT / I18N_EN 或对应的 PATTERNS 里补齐。 */
 const LANG_STORE = 'muse2api_lang';
 const LANG = (() => {
-  try { const v = localStorage.getItem(LANG_STORE); if (v === 'zh' || v === 'en') return v; } catch (e) {}
-  return /^zh\b/i.test(navigator.language || '') ? 'zh' : 'en';
+  try { const v = localStorage.getItem(LANG_STORE); if (v === 'zh' || v === 'en' || v === 'pt') return v; } catch (e) {}
+  const browserLanguage = (navigator.language || '').toLowerCase();
+  return browserLanguage.startsWith('zh') ? 'zh' : browserLanguage.startsWith('pt') ? 'pt' : 'en';
 })();
 function setLang(v) {
   try { localStorage.setItem(LANG_STORE, v); } catch (e) {}
@@ -31,6 +32,7 @@ const I18N_EN = {
   '把当前浏览器里 muse.ai 的登录态，一键同步到你的 muse2api 服务。':
     'Sync the muse.ai login session from this browser to your muse2api service in one click.',
   '服务地址（BASE URL）': 'Service URL (BASE URL)',
+  'API Key': 'API Key',
   '账号标签（可留空）': 'Account label (optional)',
   '例如 muse-main': 'e.g. muse-main',
   '读取并导入': 'Read and import',
@@ -71,6 +73,50 @@ const I18N_EN = {
   'API key 无效': 'Invalid API key',
 };
 
+/* 整句：中文 → Português (Brasil) */
+const I18N_PT = {
+  'Muse2API Cookie 导入': 'Importação de Cookies do Muse2API',
+  '把当前浏览器里 muse.ai 的登录态，一键同步到你的 muse2api 服务。':
+    'Envie a sessão do muse.ai deste navegador para o seu serviço Muse2API.',
+  '服务地址（BASE URL）': 'Endereço do serviço',
+  'API Key': 'Chave de acesso',
+  '账号标签（可留空）': 'Nome da conta (opcional)',
+  '例如 muse-main': 'Ex.: Conta Muse 1',
+  '读取并导入': 'Conectar conta',
+  '请先填服务地址': 'O endereço do serviço está vazio.',
+  '请先填 API Key': 'A chave de acesso está vazia.',
+  '已收到 Estúdio 的一次性连接授权。无需填写 API Key。':
+    'Autorização temporária recebida do Estúdio. Você não precisa informar uma chave.',
+  '正在读取 muse.ai 的 Cookie…': 'Lendo a sessão do muse.ai…',
+  '无法确认当前窗口的 Cookie 存储区。请在已登录 Muse 的窗口中打开扩展，并确认已允许扩展在无痕/InPrivate 模式运行。':
+    'Não consegui identificar esta janela. Abra a extensão na janela em que você entrou no Muse; no modo anônimo, permita o uso da extensão.',
+  '正在读取当前{window}窗口的 muse.ai Cookie…': 'Lendo os cookies do muse.ai desta janela {window}…',
+  '无痕/InPrivate': 'anônima',
+  '普通': 'normal',
+  '\nCookie 来源：当前{window}窗口。导入仅保存登录态，请到管理页测试账号。':
+    '\nSessão lida desta janela {window}. O serviço vai salvar a conexão; depois, confira a conta na tela do Muse.',
+  '没读到 muse.ai 的 Cookie。\n请先在这个浏览器里打开并登录 https://muse.ai/ ，再回来点一次。':
+    'Não encontrei a sessão do muse.ai.\nAbra https://muse.ai/ neste navegador, entre na sua conta e tente novamente.',
+  '读到 {n} 条 Cookie，但缺核心项：{missing}\n未读到登录会话，请检查当前浏览器的登录状态和扩展权限。':
+    'Encontrei {n} cookies, mas faltam itens essenciais: {missing}.\nA sessão não foi enviada. Confira se você entrou no Muse e se a extensão tem permissão.',
+  '读到 {n} 条 Cookie，正在上传到 {base} …': 'Sessão encontrada. Conectando ao serviço {base}…',
+  'API Key 不对（服务返回 401）。\n请到管理页「账号池」页顶部复制正确的 API Key。':
+    'A chave de acesso foi recusada.\nVolte ao Estúdio e inicie a conexão novamente.',
+  '导入失败：HTTP {status}\n{body}': 'Não foi possível conectar (erro {status}).\n{body}',
+  '(自动)': '(automático)',
+  '未知': 'não informado',
+  '✓ 导入成功\n账号标签：{label}\n账号 ID：{id}\nCookie 条数：{count}\n有效期到：{expires}\n':
+    '✓ Conta conectada\nNome: {label}\nCódigo: {id}\nItens da sessão: {count}\nConexão válida até: {expires}\n',
+  '✓ 已更新登录会话\n账号标签：{label}\n账号 ID：{id}\nCookie 条数：{count}\n有效期到：{expires}\n':
+    '✓ A conexão da conta foi atualizada\nNome: {label}\nCódigo: {id}\nItens da sessão: {count}\nConexão válida até: {expires}\n',
+  '\n注意：{warning}': '\nAviso: {warning}',
+  '出错了：{msg}\n\n常见原因：\n· 服务地址填错或服务没启动\n· 这个地址不是 https（或证书不被信任）\n· 浏览器拦截了跨域请求':
+    'Não consegui conectar: {msg}\n\nConfira se o endereço está correto e se o serviço está ligado.',
+  '未解析到任何 cookie，请检查格式': 'O serviço não conseguiu ler os dados da sessão.',
+  '缺少 Authorization: Bearer <key>': 'A autorização temporária expirou. Volte ao Estúdio e conecte novamente.',
+  'API key 无效': 'A chave de acesso não é válida.',
+};
+
 /* 含富文本的块：data-i18n="key" → 英文 innerHTML */
 const I18N_EN_HTML = {
   steps: '<b>Before you start, check two things:</b><br>\n'
@@ -82,16 +128,29 @@ const I18N_EN_HTML = {
     + '    Nothing is collected or uploaded to any third-party server.',
 };
 
+const I18N_PT_HTML = {
+  steps: '<b>Antes de conectar:</b><br>\n'
+    + '    1. Entre no <a href="https://muse.ai/" target="_blank" style="color:#4f8cff">muse.ai</a> neste navegador.\n'
+    + '    2. Deixe aberta a janela em que sua conta Muse está conectada e clique em <b>Conectar conta</b>.',
+  foot: 'A extensão lê a sessão do muse.ai nesta janela e a envia somente ao endereço de serviço mostrado acima.\n'
+    + '    Na conexão iniciada pelo Estúdio, o endereço chega por uma autorização temporária.',
+};
+
 /* 服务端返回的含变量文案：[正则, 替换串] */
 const I18N_EN_PATTERNS = [
   [/^缺少核心 cookie：(.*)，该账号可能无法生成$/s, 'Missing core cookies: $1; this account may not be able to generate'],
 ];
+const I18N_PT_PATTERNS = [
+  [/^缺少核心 cookie：(.*)，该账号可能无法生成$/s, 'Faltam itens essenciais da sessão: $1. Talvez esta conta não consiga gerar clipes.'],
+];
 
 function t(s, vars) {
   let out = s;
-  if (LANG === 'en' && typeof s === 'string') {
-    if (Object.prototype.hasOwnProperty.call(I18N_EN, s)) out = I18N_EN[s];
-    else for (const [re, rep] of I18N_EN_PATTERNS) if (re.test(s)) { out = s.replace(re, rep); break; }
+  if (LANG !== 'zh' && typeof s === 'string') {
+    const dictionary = LANG === 'pt' ? I18N_PT : I18N_EN;
+    const patterns = LANG === 'pt' ? I18N_PT_PATTERNS : I18N_EN_PATTERNS;
+    if (Object.prototype.hasOwnProperty.call(dictionary, s)) out = dictionary[s];
+    else for (const [re, rep] of patterns) if (re.test(s)) { out = s.replace(re, rep); break; }
   }
   if (vars) out = out.replace(/\{(\w+)\}/g, (m, k) => (k in vars ? String(vars[k]) : m));
   return out;
@@ -99,11 +158,11 @@ function t(s, vars) {
 
 function applyLang() {
   $('langSel').value = LANG;
-  if (LANG !== 'en') return;
-  document.documentElement.lang = 'en';
+  if (LANG === 'zh') return;
+  document.documentElement.lang = LANG === 'pt' ? 'pt-BR' : 'en';
   document.title = t(document.title);
   document.querySelectorAll('[data-i18n]').forEach((el) => {
-    const html = I18N_EN_HTML[el.dataset.i18n];
+    const html = (LANG === 'pt' ? I18N_PT_HTML : I18N_EN_HTML)[el.dataset.i18n];
     if (html) el.innerHTML = html;
   });
   document.querySelectorAll('[data-i18n-text]').forEach((el) => {
