@@ -5,21 +5,27 @@ import vm from 'node:vm';
 const source = fs.readFileSync(new URL('../extension/popup.js', import.meta.url), 'utf8');
 const cookie = (value, extra = {}) => ({name: 'hatch_sess', value, domain: '.muse.ai', path: '/', httpOnly: true, ...extra});
 
-function fixture({incognito = false, tab = true, stores, cookies, language = 'zh-CN', pending = null} = {}) {
+function fixture({incognito = false, tab = true, stores, cookies, language = 'zh-CN', pending = null,
+                  base = 'https://test.invalid', permissionGranted = true} = {}) {
   const active = tab ? {id: 27, incognito} : undefined;
   const storeId = incognito ? 'private-7' : 'regular-3';
-  const calls = {reads: [], uploads: [], removed: [], saved: []};
+  const calls = {reads: [], uploads: [], removed: [], saved: [], permissionRequests: [], order: []};
   const elements = new Map();
   const element = id => {
     if (!elements.has(id)) elements.set(id, {value: '', innerHTML: '', textContent: '', className: '', style: {}, addEventListener() {}});
     return elements.get(id);
   };
-  element('base').value = 'https://test.invalid';
+  element('base').value = base;
   element('key').value = 'fixture-key';
   const context = vm.createContext({
     document: {getElementById: element, querySelectorAll: () => [], documentElement: {}, title: ''},
-    navigator: {language}, localStorage: {getItem: () => null},
+    URL, navigator: {language}, localStorage: {getItem: () => null},
     chrome: {
+      permissions: {request: async value => {
+        calls.permissionRequests.push(Array.from(value.origins));
+        calls.order.push('permission');
+        return permissionGranted;
+      }},
       storage: {local: {get: async () => ({muse2api_pending_connect: pending}), set: async value => calls.saved.push(value), remove: async key => calls.removed.push(key)}},
       tabs: {query: async () => active ? [active] : []},
       cookies: {
@@ -28,6 +34,7 @@ function fixture({incognito = false, tab = true, stores, cookies, language = 'zh
         ],
         getAll: async query => {
           calls.reads.push(query);
+          calls.order.push('cookies');
           assert.equal(query.storeId, storeId, 'must use the active tab store, including regular mode');
           assert.equal(query.url, 'https://muse.ai/api/session');
           assert.equal(query.domain, undefined, 'must not collect every Muse subdomain');
@@ -41,7 +48,7 @@ function fixture({incognito = false, tab = true, stores, cookies, language = 'zh
     },
   });
   vm.runInContext(source, context);
-  return {calls, element, run: code => vm.runInContext(code, context)};
+  return {calls, element, run: code => vm.runInContext(code, context), ready: () => vm.runInContext('extensionReady', context)};
 }
 
 let checks = 0;
@@ -74,9 +81,14 @@ for (const options of [{tab: false}, {stores: [{id: 'wrong-default', tabIds: [99
 }
 {
   const f = fixture({incognito: true, cookies: [cookie('httpOnly%3Afixture%2Bvalue', {expirationDate:2000000000})]});
+  await f.ready();
   await f.run('run()');
-  assert.equal(f.calls.uploads.length, 1);
+  assert.equal(f.calls.uploads.length, 1, f.element('log').textContent);
   assert.equal(f.calls.uploads[0].body.cookies.hatch_sess, 'httpOnly%3Afixture%2Bvalue');
+  assert.equal(f.calls.uploads[0].request.redirect, 'error', 'cookie uploads must not follow redirects');
+  assert.deepEqual(f.calls.permissionRequests[0], ['https://test.invalid/*']);
+  assert.ok(f.calls.order.indexOf('permission') < f.calls.order.indexOf('cookies'),
+            'obtain destination access before reading Muse cookies');
   assert.equal(f.calls.uploads[0].body.expires.hatch_sess, 2000000000);
   assert.match(f.element('log').textContent, /Cookie 来源：当前无痕\/InPrivate窗口/);
   assert.match(f.element('log').textContent, /请到管理页测试账号/);
@@ -84,6 +96,7 @@ for (const options of [{tab: false}, {stores: [{id: 'wrong-default', tabIds: [99
 }
 for (const options of [{tab: false}, {cookies: [cookie('')]}]) {
   const f = fixture(options);
+  await f.ready();
   await f.run('run()');
   assert.equal(f.calls.uploads.length, 0);
   assert.equal(f.element('go').disabled, false);
@@ -91,28 +104,60 @@ for (const options of [{tab: false}, {cookies: [cookie('')]}]) {
 }
 {
   const f = fixture({incognito: true, language: 'en-US'});
+  await f.ready();
   await f.run('run()');
   assert.match(f.element('log').textContent, /current Incognito\/InPrivate window/);
   checks++;
 }
 {
   const f = fixture({pending: {ticket: 'one-time-ticket', base: 'http://127.0.0.1:18610', expires_at: Date.now() + 60_000}});
+  await f.ready();
   await f.run('run()');
   assert.equal(f.calls.uploads.length, 1);
   assert.equal(f.calls.uploads[0].url, 'http://127.0.0.1:18610/admin/accounts/connect-ticket');
   assert.equal(f.calls.uploads[0].request.headers['X-Connect-Ticket'], 'one-time-ticket');
   assert.equal(f.calls.uploads[0].request.headers.Authorization, undefined, 'the permanent key must not be sent');
+  assert.equal(f.calls.permissionRequests.length, 0, 'loopback hosts are pre-authorized by the minimal manifest scope');
   assert.deepEqual(f.calls.removed, ['muse2api_pending_connect']);
   assert.equal(f.calls.saved[0].muse2api_ext_cfg.key, '', 'ticket import must clear any previously stored permanent key');
   checks++;
 }
 {
   const f = fixture({pending: {ticket: 'expired-ticket', base: 'http://127.0.0.1:18610', expires_at: Date.now() - 1}});
+  await f.ready();
   await f.run('run()');
   assert.equal(f.calls.uploads.length, 0, 'expired tickets must never be sent');
   assert.deepEqual(f.calls.removed, ['muse2api_pending_connect']);
   assert.match(f.element('log').textContent, /Conexão temporária expirada/);
   assert.doesNotMatch(f.element('log').textContent, /API Key/);
+  checks++;
+}
+{
+  const f = fixture({permissionGranted: false});
+  await f.ready();
+  await f.run('run()');
+  assert.equal(f.calls.reads.length, 0, 'do not read Muse cookies if destination permission is denied');
+  assert.equal(f.calls.uploads.length, 0);
+  assert.match(f.element('log').textContent, /permissão.*serviço/i);
+  checks++;
+}
+{
+  const f = fixture({base: 'http://remote.example'});
+  await f.ready();
+  await f.run('run()');
+  assert.equal(f.calls.permissionRequests.length, 0, 'never request an insecure remote host');
+  assert.equal(f.calls.reads.length, 0);
+  assert.equal(f.calls.uploads.length, 0);
+  assert.match(f.element('log').textContent, /HTTPS/);
+  checks++;
+}
+for (const base of ['https://service.example/path', 'https://user:pass@service.example', 'https://service.example/?token=fixture']) {
+  const f = fixture({base});
+  await f.ready();
+  await f.run('run()');
+  assert.equal(f.calls.permissionRequests.length, 0, 'reject paths and embedded credentials before prompting');
+  assert.equal(f.calls.reads.length, 0, 'reject malformed destinations before reading cookies');
+  assert.equal(f.calls.uploads.length, 0);
   checks++;
 }
 console.log(`PASS: ${checks} extension cookie-store, URL scope, duplicate precedence and import checks; no live cookies/network`);

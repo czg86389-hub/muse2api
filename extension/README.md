@@ -18,7 +18,7 @@ Este complemento permite ligar sua conta Muse ao serviço Muse2API. Você entra 
 4. Na mesma janela do navegador, clique no ícone do complemento **Importação de Cookies do Muse2API** e depois em **Conectar conta**.
 5. Volte ao Estúdio. A conta aparece na lista depois que o serviço confirma a conexão.
 
-O Estúdio entrega ao complemento uma autorização temporária, usada uma única vez. No fluxo normal, não copie nem digite a chave principal do serviço. A sessão Muse é enviada ao endereço do serviço recebido nessa autorização para que ele possa usar a conta.
+O Estúdio entrega ao complemento uma autorização temporária, usada uma única vez. No fluxo normal, não copie nem digite a chave principal do serviço. Antes de ler a sessão, o navegador pede permissão para o endereço HTTPS do serviço escolhido. A sessão Muse é enviada somente a esse endereço. Endereços HTTP são aceitos apenas para `localhost` neste computador.
 
 ## Se algo der errado
 

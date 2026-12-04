@@ -71,6 +71,10 @@ const I18N_EN = {
   '未解析到任何 cookie，请检查格式': 'No cookies could be parsed; please check the format',
   '缺少 Authorization: Bearer <key>': 'Missing Authorization: Bearer <key>',
   'API key 无效': 'Invalid API key',
+  'Endereço do serviço inválido.': 'Invalid service address.',
+  'Use somente o endereço principal do serviço, sem caminho ou parâmetros.': 'Enter only the service root address, without a path or parameters.',
+  'Endereços fora deste computador precisam usar HTTPS.': 'Service addresses outside this computer must use HTTPS.',
+  'Permissão negada para o endereço do serviço. Nenhum cookie foi lido.': 'Permission denied for the service address. No cookies were read.',
 };
 
 /* 整句：中文 → Português (Brasil) */
@@ -115,6 +119,10 @@ const I18N_PT = {
   '未解析到任何 cookie，请检查格式': 'O serviço não conseguiu ler os dados da sessão.',
   '缺少 Authorization: Bearer <key>': 'A autorização temporária expirou. Volte ao Estúdio e conecte novamente.',
   'API key 无效': 'A chave de acesso não é válida.',
+  'Endereço do serviço inválido.': 'O endereço do serviço não é válido.',
+  'Use somente o endereço principal do serviço, sem caminho ou parâmetros.': 'Informe somente o endereço principal do serviço, sem caminho nem parâmetros.',
+  'Endereços fora deste computador precisam usar HTTPS.': 'Endereços fora deste computador precisam usar HTTPS.',
+  'Permissão negada para o endereço do serviço. Nenhum cookie foi lido.': 'A permissão para o serviço foi negada. Nenhuma sessão foi lida.',
 };
 
 /* 含富文本的块：data-i18n="key" → 英文 innerHTML */
@@ -189,6 +197,28 @@ function normBase(v) {
   s = s.replace(/\/+$/, '');
   s = s.replace(/\/v1$/i, '');
   return s;
+}
+
+function destination(base) {
+  let url;
+  try { url = new URL(base); } catch (e) { throw new Error('Endereço do serviço inválido.'); }
+  if (url.username || url.password || url.search || url.hash || (url.pathname !== '/' && url.pathname !== '')) {
+    throw new Error('Use somente o endereço principal do serviço, sem caminho ou parâmetros.');
+  }
+  const loopback = url.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(url.hostname);
+  if (url.protocol !== 'https:' && !loopback) {
+    throw new Error('Endereços fora deste computador precisam usar HTTPS.');
+  }
+  return { url, loopback };
+}
+
+async function allowDestination(base) {
+  const { url, loopback } = destination(base);
+  if (!loopback) {
+    const origin = `https://${url.hostname}/*`;
+    const granted = await chrome.permissions.request({ origins: [origin] });
+    if (!granted) throw new Error('Permissão negada para o endereço do serviço. Nenhum cookie foi lido.');
+  }
 }
 
 async function loadCfg() {
@@ -272,6 +302,7 @@ async function run() {
   log(t('正在读取 muse.ai 的 Cookie…'));
 
   try {
+    await allowDestination(base);
     const { cookies, expires, windowKind } = await grabCookies();
     const names = Object.keys(cookies);
     if (!names.length) {
@@ -296,6 +327,7 @@ async function run() {
       method: 'POST',
       headers,
       body: JSON.stringify({ label, cookies, expires }),
+      redirect: 'error',
     });
 
     const text = await r.text();
@@ -337,4 +369,4 @@ async function run() {
 applyLang();
 $('langSel').addEventListener('change', (e) => setLang(e.target.value));
 $('go').addEventListener('click', run);
-loadCfg();
+const extensionReady = loadCfg();
