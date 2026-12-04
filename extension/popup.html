@@ -52,11 +52,14 @@
   </h1>
   <p class="sub" data-i18n-text>把当前浏览器里 muse.ai 的登录态，一键同步到你的 muse2api 服务。</p>
 
-  <label data-i18n-text>服务地址（BASE URL）</label>
-  <input id="base" placeholder="http://your-server-ip:18610" spellcheck="false">
+  <div id="manualConfig">
+    <label data-i18n-text>服务地址（BASE URL）</label>
+    <input id="base" placeholder="http://your-server-ip:18610" spellcheck="false">
 
-  <label>API Key</label>
-  <input id="key" placeholder="m2a_..." spellcheck="false">
+    <label>API Key</label>
+    <input id="key" placeholder="m2a_..." spellcheck="false">
+  </div>
+  <p id="ticketNotice" class="sub" data-i18n-text style="display:none">Conexão temporária recebida do Estúdio. A chave principal não será pedida.</p>
 
   <label data-i18n-text>账号标签（可留空）</label>
   <input id="label" placeholder="例如 muse-main" spellcheck="false">

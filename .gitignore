@@ -43,6 +43,7 @@ data/thumbnails/
 data/mail_accounts.txt
 chrome-profile/
 muse2api-profiles/
+muse-system-video-*/
 
 # Logs & Backups
 *.log

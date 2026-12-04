@@ -1,0 +1,11 @@
+.git/
+.env
+.env.*
+data/
+tests/
+muse-system-video-*/
+.venv/
+venv/
+__pycache__/
+.pytest_cache/
+*.py[cod]

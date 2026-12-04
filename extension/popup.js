@@ -37,6 +37,9 @@ const I18N_EN = {
   // popup.js 日志 / 状态
   '请先填服务地址': 'Please enter the service URL first',
   '请先填 API Key': 'Please enter the API Key first',
+  'Conexão temporária recebida do Estúdio. A chave principal não será pedida.': 'A temporary Studio connection is ready. The permanent key will not be requested.',
+  '连接已过期，请回到 Estúdio 再点一次“连接账号”。': 'The connection expired. Return to Studio and click “Connect account” again.',
+  '已收到 Estúdio 的一次性连接授权。无需填写 API Key。': 'A one-time Studio connection is ready. No API Key is needed.',
   '正在读取 muse.ai 的 Cookie…': 'Reading muse.ai cookies…',
   '无法确认当前窗口的 Cookie 存储区。请在已登录 Muse 的窗口中打开扩展，并确认已允许扩展在无痕/InPrivate 模式运行。':
     'Cannot identify the current window\'s cookie store. Open the extension in the window signed in to Muse, and allow it in Incognito/InPrivate mode if needed.',
@@ -57,6 +60,8 @@ const I18N_EN = {
   '未知': 'unknown',
   '✓ 导入成功\n账号标签：{label}\n账号 ID：{id}\nCookie 条数：{count}\n有效期到：{expires}\n':
     '✓ Imported successfully\nAccount label: {label}\nAccount ID: {id}\nCookie count: {count}\nValid until: {expires}\n',
+  '✓ 已更新登录会话\n账号标签：{label}\n账号 ID：{id}\nCookie 条数：{count}\n有效期到：{expires}\n':
+    '✓ Login session updated\nAccount label: {label}\nAccount ID: {id}\nCookie count: {count}\nValid until: {expires}\n',
   '\n注意：{warning}': '\nNote: {warning}',
   '出错了：{msg}\n\n常见原因：\n· 服务地址填错或服务没启动\n· 这个地址不是 https（或证书不被信任）\n· 浏览器拦截了跨域请求':
     'Something went wrong: {msg}\n\nCommon causes:\n· The service URL is wrong or the service is not running\n· The URL is not https (or the certificate is not trusted)\n· The browser blocked the cross-origin request',
@@ -111,8 +116,10 @@ function applyLang() {
 
 function log(html, cls) {
   const el = $('log');
-  el.className = 'show';
-  el.innerHTML = cls ? `<span class="${cls}">${html}</span>` : html;
+  el.className = cls && ['ok', 'bad', 'warn'].includes(cls) ? `show ${cls}` : 'show';
+  // Service responses and browser errors are untrusted. Render them as text so a
+  // crafted error cannot execute markup inside this privileged extension popup.
+  el.textContent = String(html);
 }
 
 /* 规范化服务地址：去掉结尾斜杠和 /v1 后缀 */
@@ -126,11 +133,18 @@ function normBase(v) {
 }
 
 async function loadCfg() {
-  const o = await chrome.storage.local.get(STORE);
+  const o = await chrome.storage.local.get([STORE, 'muse2api_pending_connect']);
   const c = o[STORE] || {};
   if (c.base) $('base').value = c.base;
   if (c.key) $('key').value = c.key;
   if (c.label) $('label').value = c.label;
+  const pending = o.muse2api_pending_connect;
+  if (pending?.ticket && pending.expires_at > Date.now()) {
+    $('base').value = pending.base;
+    $('manualConfig').style.display = 'none';
+    $('ticketNotice').style.display = 'block';
+    log(t('已收到 Estúdio 的一次性连接授权。无需填写 API Key。'), 'ok');
+  }
   // 没有配置过就尝试从当前标签页猜一个（用户在管理页上时）
   if (!c.base) {
     try {
@@ -145,11 +159,11 @@ async function loadCfg() {
   }
 }
 
-async function saveCfg() {
+async function saveCfg({ clearKey = false } = {}) {
   await chrome.storage.local.set({
     [STORE]: {
       base: normBase($('base').value),
-      key: $('key').value.trim(),
+      key: clearKey ? '' : $('key').value.trim(),
       label: $('label').value.trim(),
     },
   });
@@ -179,12 +193,19 @@ async function grabCookies() {
 }
 
 async function run() {
-  const base = normBase($('base').value);
+  const saved = await chrome.storage.local.get('muse2api_pending_connect');
+  let pending = saved.muse2api_pending_connect;
+  if (pending && pending.expires_at <= Date.now()) {
+    await chrome.storage.local.remove('muse2api_pending_connect');
+    pending = null;
+  }
+  const base = normBase(pending?.base || $('base').value);
   const key = $('key').value.trim();
   const label = $('label').value.trim();
 
   if (!base) return log(t('请先填服务地址'), 'bad');
-  if (!key) return log(t('请先填 API Key'), 'bad');
+  if (!pending && !key) return log(t('请先填 API Key'), 'bad');
+  if (!pending && saved.muse2api_pending_connect) return log(t('连接已过期，请回到 Estúdio 再点一次“连接账号”。'), 'bad');
 
   $('go').disabled = true;
   log(t('正在读取 muse.ai 的 Cookie…'));
@@ -206,12 +227,13 @@ async function run() {
 
     log(t('读到 {n} 条 Cookie，正在上传到 {base} …', { n: names.length, base }));
 
-    const r = await fetch(base + '/admin/accounts', {
+    const endpoint = pending ? '/admin/accounts/connect-ticket' : '/admin/accounts';
+    const headers = { 'Content-Type': 'application/json' };
+    if (pending) headers['X-Connect-Ticket'] = pending.ticket;
+    else headers.Authorization = 'Bearer ' + key;
+    const r = await fetch(base + endpoint, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': 'Bearer ' + key,
-      },
+      headers,
       body: JSON.stringify({ label, cookies, expires }),
     });
 
@@ -220,6 +242,7 @@ async function run() {
     try { data = JSON.parse(text); } catch (e) { data = { raw: text }; }
 
     if (r.status === 401) {
+      if (pending) return log(t('连接已过期，请回到 Estúdio 再点一次“连接账号”。'), 'bad');
       return log(t('API Key 不对（服务返回 401）。\n'
                  + '请到管理页「账号池」页顶部复制正确的 API Key。'), 'bad');
     }
@@ -229,8 +252,10 @@ async function run() {
     }
 
     const a = (data.added && data.added[0]) || {};
-    await saveCfg();
-    log(t('✓ 导入成功\n账号标签：{label}\n账号 ID：{id}\nCookie 条数：{count}\n有效期到：{expires}\n', {
+    if (pending) await chrome.storage.local.remove('muse2api_pending_connect');
+    await saveCfg({ clearKey: Boolean(pending) });
+    log(t(data.relogin ? '✓ 已更新登录会话\n账号标签：{label}\n账号 ID：{id}\nCookie 条数：{count}\n有效期到：{expires}\n'
+                       : '✓ 导入成功\n账号标签：{label}\n账号 ID：{id}\nCookie 条数：{count}\n有效期到：{expires}\n', {
           label: a.label || label || t('(自动)'),
           id: a.id || '?',
           count: a.cookie_count || names.length,

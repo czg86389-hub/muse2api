@@ -38,6 +38,7 @@ import logging
 import os
 import re
 import queue
+import secrets
 import threading
 import time
 import uuid
@@ -237,6 +238,9 @@ class AccountPoolManager:
 GEN_LOCK = ConcurrencyLock(limit=CFG.max_concurrency)
 ACCOUNT_POOL = AccountPoolManager(store)
 IMAGE_TASK_LOCK = threading.Lock()
+CONNECT_TICKET_LOCK = threading.Lock()
+CONNECT_TICKETS: dict[str, dict] = {}
+CONNECT_TICKET_TTL_S = 600
 QUEUE_POLICY = QueuePolicy(os.path.join(CFG.data_dir, "generation-queue.json"))
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -592,6 +596,10 @@ class VideoRequest(BaseModel):
     files: list | None = None
     image_url: Any = None
     reference_image: str | None = None
+    # Factory-managed requests pin a single account and task id. The caller
+    # owns rotation/retries so an ambiguous response cannot silently spend twice.
+    account_id: str | None = None
+    system_managed: bool = False
 
 
 class ChatMessage(BaseModel):
@@ -1192,7 +1200,8 @@ def _run_generation(prompt: str, kind: str, timeout: int,
                     account_id: str | None = None, on_progress=None,
                     reference_image: str | None = None,
                     reference_images: list[str] | None = None,
-                    on_acquired=None, on_account=None, on_queue=None, on_error=None) -> tuple[dict, str | None]:
+                    on_acquired=None, on_account=None, on_queue=None, on_error=None,
+                    retry_failed: bool = True) -> tuple[dict, str | None]:
     if not any(a.get("enabled", True) and a.get("cookies") for a in store.accounts):
         raise MuseGenerationError("没有可用的生成账号，请检查账号池")
     queue_timeout = QUEUE_POLICY.settings()["queue_timeout"]
@@ -1202,7 +1211,7 @@ def _run_generation(prompt: str, kind: str, timeout: int,
     _generation_callback(on_queue, queued)
     if not acquired:
         raise MuseGenerationError("排队时限已到，尚未开始生成；请稍后重试或调整独立排队时限")
-    if (kind == "video" and not account_id and VIDEO_HEDGE and _overload_recent()
+    if (kind == "video" and retry_failed and not account_id and VIDEO_HEDGE and _overload_recent()
             and _idle_account_count() >= 2 and GEN_LOCK.acquire(blocking=False)):
         # Both slots now belong to the two parallel attempts, which release them.
         return _run_generation_hedged(prompt, kind, timeout, on_progress, reference_image,
@@ -1213,7 +1222,8 @@ def _run_generation(prompt: str, kind: str, timeout: int,
                                       on_progress, reference_image, reference_images,
                                       on_acquired=on_acquired, on_account=on_account,
                                       on_queue=on_queue, on_error=on_error,
-                                      queued=queued, queue_timeout=queue_timeout)
+                                      queued=queued, queue_timeout=queue_timeout,
+                                      retry_failed=retry_failed)
     finally:
         GEN_LOCK.release()
 
@@ -1298,7 +1308,8 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                     reference_images: list[str] | None = None,
                     deadline=None, on_acquired=None, on_account=None,
                     on_queue=None, on_error=None, queued=0.0, queue_timeout=None,
-                    stop_event: threading.Event | None = None) -> tuple[dict, str | None]:
+                    stop_event: threading.Event | None = None,
+                    retry_failed: bool = True) -> tuple[dict, str | None]:
     def cancelled() -> bool:
         return stop_event is not None and stop_event.is_set()
 
@@ -1328,7 +1339,7 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
             on_acquired()
         # Two attempts for ordinary failures; a temporary Muse media outage
         # (MuseServiceBusyError) earns up to BUSY_RETRIES extra attempts after a pause.
-        attempt_limit, busy_used, attempt, first_busy = 2, 0, -1, None
+        attempt_limit, busy_used, attempt, first_busy = (2 if retry_failed else 1), 0, -1, None
         while True:
             attempt += 1
             busy = isinstance(last_exc, MuseServiceBusyError)
@@ -1358,6 +1369,8 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 else:
                     time.sleep(BUSY_RETRY_DELAY)
             if attempt > 0:
+                if not retry_failed:
+                    break
                 old_id = cur_acc["id"] if cur_acc else None
                 if old_id:
                     ACCOUNT_POOL.release(old_id)
@@ -1694,14 +1707,50 @@ async def images_edits(request: Request, _=Depends(auth)):
 # ------------------------- 生视频（异步任务） -------------------------
 @app.post("/v1/videos")
 @app.post("/v1/videos/generations")
-async def create_video(req: VideoRequest, _=Depends(auth)):
+async def create_video(req: VideoRequest,
+                       idempotency_key: str | None = Header(default=None),
+                       _=Depends(auth)):
+    # Direct calls in workers/tests receive FastAPI's Header marker as the Python
+    # default. Real HTTP requests are parsed to str/None before entering here.
+    if not isinstance(idempotency_key, str):
+        idempotency_key = None
+    if req.account_id and not req.system_managed:
+        raise HTTPException(400, "account_id is reserved for system-managed requests")
+    if req.system_managed and not req.account_id:
+        raise HTTPException(400, "system-managed video requests require account_id")
+    if req.account_id and not store.get_account(req.account_id):
+        raise HTTPException(404, "requested account does not exist")
+    if req.system_managed and not idempotency_key:
+        raise HTTPException(400, "system-managed video requests require Idempotency-Key")
+    if idempotency_key and len(idempotency_key) > 256:
+        raise HTTPException(400, "Idempotency-Key too long")
     ref_images = await asyncio.to_thread(
         _prepare_reference_images, _video_references(req))
 
     prompt = build_video_prompt(req, _reference_kinds(ref_images))
     timeout = req.timeout or CFG.video_timeout
-    task = store.create_task("video", req.prompt)
-    store.update_task(task["id"], api_prompt=prompt, queue_elapsed=0.0)
+    key_hash = hashlib.sha256(idempotency_key.encode()).hexdigest() if idempotency_key else None
+    request_hash = hashlib.sha256(json.dumps(
+        {"request": req.model_dump(by_alias=True), "references": ref_images},
+        sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    with IMAGE_TASK_LOCK:
+        if key_hash:
+            for existing in store.tasks.values():
+                if existing.get("video_request_key") == key_hash:
+                    if existing.get("video_request_hash") != request_hash:
+                        raise HTTPException(409, "Idempotency-Key reused with different request")
+                    return {"id": existing["id"], "task_id": existing["id"],
+                            "object": "video.task", "status": existing["status"],
+                            "progress": existing.get("progress", 0),
+                            "created_at": existing["created_at"]}
+        if sum(t.get("kind") == "video" and t.get("status") in ("queued", "processing")
+               for t in store.tasks.values()) >= 8:
+            raise HTTPException(429, "Video queue is full; retry later")
+        task = store.create_task("video", req.prompt)
+        store.update_task(task["id"], api_prompt=prompt, queue_elapsed=0.0,
+                          account_id_requested=req.account_id,
+                          video_request_key=key_hash, video_request_hash=request_hash,
+                          system_managed=bool(req.system_managed), attempts=0)
 
     store.update_task(task["id"], progress=10)
 
@@ -1713,8 +1762,15 @@ async def create_video(req: VideoRequest, _=Depends(auth)):
         try:
             def prog_cb(p):
                 store.update_task(task["id"], progress=p)
-            res, acc_id = _run_generation(prompt, "video", timeout, on_progress=prog_cb,
-                                          reference_images=ref_images, on_acquired=_on_acquired, on_account=timing.account,
+            def account_cb(aid, attempt):
+                store.update_task(task["id"], account=aid, attempts=attempt)
+            res, acc_id = _run_generation(prompt, "video", timeout,
+                                          account_id=req.account_id,
+                                          retry_failed=not req.system_managed,
+                                          on_progress=prog_cb,
+                                          reference_images=ref_images, on_acquired=_on_acquired,
+                                          on_account=lambda aid, attempt: (timing.account(aid, attempt),
+                                                                          account_cb(aid, attempt)),
                 on_queue=timing.queued, on_error=timing.error)
             vurl = media_url(res["filename"])
             store.update_task(task["id"], status="completed", progress=100, account=acc_id,
@@ -1725,12 +1781,33 @@ async def create_video(req: VideoRequest, _=Depends(auth)):
                                       "filename": res["filename"],
                                       "bytes": res["size"], "kind": res["kind"]})
         except Exception as exc:  # noqa: BLE001
+            # `account` já foi gravado na tarefa pelo `timing.account` quando a conta foi obtida; o
+            # `store.update_task` lê dali para pôr a conta em espera se o erro for limite do período.
             store.update_task(task["id"], status="failed",
                               **timing.finish(), error=str(exc))
 
     threading.Thread(target=worker, daemon=True).start()
     return {"id": task["id"], "task_id": task["id"], "object": "video.task", "status": "queued",
             "progress": 10, "created_at": task["created_at"]}
+
+
+@app.get("/v1/videos/by-idempotency")
+def find_video_by_idempotency(idempotency_key: str = Header(..., alias="Idempotency-Key"),
+                              _=Depends(auth)):
+    """Resolve a client timeout without creating a second video task.
+
+    The raw key is never stored or returned; tasks keep its SHA-256 digest. This route is
+    authenticated like task creation and only exposes the public task status/result fields.
+    """
+    if len(idempotency_key) > 256:
+        raise HTTPException(400, "Idempotency-Key too long")
+    key_hash = hashlib.sha256(idempotency_key.encode()).hexdigest()
+    task = store.find_video_by_request_key(key_hash)
+    if not task:
+        raise HTTPException(404, "no video task exists for this Idempotency-Key")
+    return {key: task[key] for key in (
+        "id", "status", "progress", "created_at", "error", "account", "attempts", "url", "video", "result"
+    ) if key in task}
 
 
 @app.get("/v1/videos/{task_id}")
@@ -2171,7 +2248,19 @@ def admin_status(_=Depends(auth)):
 # ------------------------- 管理：账号池 -------------------------
 @app.get("/admin/accounts")
 def list_accounts(_=Depends(auth)):
-    return {"accounts": store.list_accounts(), "stats": store.stats()}
+    # Expose only whether an account is currently leased; cookies and proxy details
+    # remain excluded by Store.public_account(). The factory waits on busy accounts
+    # rather than treating them as exhausted or submitting work through them.
+    with ACCOUNT_POOL.cond:
+        busy = set(ACCOUNT_POOL.busy_accounts)
+    accounts = store.list_accounts()
+    for account in accounts:
+        account["busy"] = account.get("id") in busy
+        account["managed_videos_24h"] = store.managed_video_usage_24h(account.get("id"))
+        limit = store.managed_video_limit_observation(account.get("id"))
+        account["managed_video_daily_limit_lower_bound"] = limit["lower_bound"]
+        account["managed_video_limit_observed_at"] = limit["observed_at"]
+    return {"accounts": accounts, "stats": store.stats()}
 
 
 @app.post("/admin/accounts")
@@ -2212,6 +2301,79 @@ def add_account(req: AccountRequest, _=Depends(auth)):
             "essential_missing": missing,
             "warning": (f"缺少核心 cookie：{', '.join(missing)}，该账号可能无法生成"
                         if missing else "")}
+
+
+@app.post("/admin/connect-tickets")
+def issue_account_connect_ticket(_=Depends(auth)):
+    """Issue a short-lived, one-account import token for the authenticated Studio bridge."""
+    return _new_account_connect_ticket()
+
+
+def _new_account_connect_ticket(account_id: str | None = None) -> dict:
+    now = time.time()
+    ticket = secrets.token_urlsafe(32)
+    with CONNECT_TICKET_LOCK:
+        for old, expires in list(CONNECT_TICKETS.items()):
+            if expires.get("expires_at", 0) <= now:
+                CONNECT_TICKETS.pop(old, None)
+        CONNECT_TICKETS[ticket] = {"expires_at": now + CONNECT_TICKET_TTL_S,
+                                   "account_id": account_id}
+    return {"ticket": ticket, "expires_in": CONNECT_TICKET_TTL_S}
+
+
+@app.post("/admin/accounts/{aid}/connect-ticket")
+def issue_account_relogin_ticket(aid: str, _=Depends(auth)):
+    with ACCOUNT_POOL.cond:
+        account = store.get_account(aid)
+        if not account:
+            raise HTTPException(404, "账号不存在")
+        if aid in ACCOUNT_POOL.busy_accounts:
+            raise HTTPException(409, "账号正在使用，请稍后重试")
+    return _new_account_connect_ticket(aid)
+
+
+@app.post("/admin/accounts/connect-ticket")
+async def add_account_with_connect_ticket(req: AccountRequest,
+                                          connect_ticket: str = Header(..., alias="X-Connect-Ticket")):
+    """Import one browser session without exposing the persistent service API key to the extension."""
+    if req.batch or req.cookie_header or req.proxy:
+        raise HTTPException(400, "connection tickets accept one browser session only")
+    if not req.cookies.get("hatch_sess"):
+        raise HTTPException(400, "missing required Muse login cookie")
+    if len(req.cookies) > 64 or sum(len(k) + len(v) for k, v in req.cookies.items()) > 64 * 1024:
+        raise HTTPException(413, "browser session is too large")
+    if len(req.label) > 80:
+        raise HTTPException(400, "account label is too long")
+    if not set(ESSENTIAL_COOKIES).issubset(req.cookies):
+        raise HTTPException(400, "browser session is missing required Muse cookies")
+    now = time.time()
+    with CONNECT_TICKET_LOCK:
+        record = CONNECT_TICKETS.get(connect_ticket)
+        if not record or record["expires_at"] <= now:
+            CONNECT_TICKETS.pop(connect_ticket, None)
+            raise HTTPException(401, "connection ticket is missing, expired, or already used")
+        account_id = record.get("account_id")
+        if account_id:
+            with ACCOUNT_POOL.cond:
+                if account_id in ACCOUNT_POOL.busy_accounts:
+                    raise HTTPException(409, "账号正在使用，请稍后重试")
+                if not store.get_account(account_id):
+                    CONNECT_TICKETS.pop(connect_ticket, None)
+                    raise HTTPException(404, "账号不存在")
+                CONNECT_TICKETS.pop(connect_ticket, None)
+                account = store.update_account(
+                    account_id, cookies=req.cookies, ok=None, note="session updated",
+                    expiry_anchor=int(now), cookies_exp=req.expires, espera_ate=0)
+        else:
+            CONNECT_TICKETS.pop(connect_ticket, None)
+            account = store.add_account(req.cookies, req.label, cookies_exp=req.expires)
+    validation = await test_account(account["id"], _=True)
+    valid = isinstance(validation, dict) and bool(validation.get("ok"))
+    return {"added": [{"id": account["id"], "label": account["label"],
+                       "cookie_count": len(req.cookies), "expires_at": account.get("expires_at")}],
+            "count": 1, "essential_missing": [],
+            "warning": "" if valid else "Sessão recebida, mas o Muse ainda não confirmou o login. Confira a conta na tela de contas.",
+            "relogin": bool(account_id), "session_verified": valid}
 
 
 # One short-lived receipt per account; credentials are represented only by a hash.

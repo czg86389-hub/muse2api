@@ -9,6 +9,12 @@
     "storage",
     "activeTab"
   ],
+  "background": { "service_worker": "background.js" },
+  "content_scripts": [{
+    "matches": ["http://127.0.0.1:8787/*"],
+    "js": ["connect-bridge.js"],
+    "run_at": "document_idle"
+  }],
   "host_permissions": [
     "https://muse.ai/*",
     "https://*.muse.ai/*",
