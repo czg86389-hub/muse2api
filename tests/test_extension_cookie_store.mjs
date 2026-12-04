@@ -6,7 +6,7 @@ const source = fs.readFileSync(new URL('../extension/popup.js', import.meta.url)
 const cookie = (value, extra = {}) => ({name: 'hatch_sess', value, domain: '.muse.ai', path: '/', httpOnly: true, ...extra});
 
 function fixture({incognito = false, tab = true, stores, cookies, language = 'zh-CN', pending = null,
-                  base = 'https://test.invalid', permissionGranted = true, onPermission} = {}) {
+                  base = 'https://test.invalid', permissionGranted = true, onPermission, onCookies} = {}) {
   let currentPending = pending;
   const active = tab ? {id: 27, incognito} : undefined;
   const storeId = incognito ? 'private-7' : 'regular-3';
@@ -46,6 +46,7 @@ function fixture({incognito = false, tab = true, stores, cookies, language = 'zh
           assert.equal(query.storeId, storeId, 'must use the active tab store, including regular mode');
           assert.equal(query.url, 'https://muse.ai/api/session');
           assert.equal(query.domain, undefined, 'must not collect every Muse subdomain');
+          if (onCookies) await onCookies(value => { currentPending = value; });
           return cookies ?? [cookie(incognito ? 'private-valid' : 'regular-valid')];
         },
       },
@@ -156,6 +157,20 @@ for (const change of [
   await f.run('run()');
   assert.equal(f.calls.reads.length, 0, 'revalidate a one-time ticket after permission UI returns');
   assert.equal(f.calls.uploads.length, 0, 'never upload cookies with a changed or expired ticket');
+  assert.match(f.element('log').textContent, change.message);
+  if (change.expires_at <= Date.now()) assert.deepEqual(f.calls.removed, ['muse2api_pending_connect']);
+  checks++;
+}
+for (const change of [
+  {ticket: 'replacement-ticket', expires_at: Date.now() + 60_000, message: /Conexão temporária mudou/},
+  {ticket: 'one-time-ticket', expires_at: Date.now() - 1, message: /Conexão temporária expirada/},
+]) {
+  const pending = {ticket: 'original-ticket', base: 'http://127.0.0.1:18610', expires_at: Date.now() + 60_000};
+  const f = fixture({pending, onCookies: async replace => replace({...pending, ...change})});
+  await f.ready();
+  await f.run('run()');
+  assert.equal(f.calls.reads.length, 1, 'cookies may be read only after the destination is authorized');
+  assert.equal(f.calls.uploads.length, 0, 'revalidate the one-time ticket immediately before upload');
   assert.match(f.element('log').textContent, change.message);
   if (change.expires_at <= Date.now()) assert.deepEqual(f.calls.removed, ['muse2api_pending_connect']);
   checks++;

@@ -346,6 +346,20 @@ async function run() {
       return;
     }
 
+    if (pending) {
+      const latest = (await chrome.storage.local.get('muse2api_pending_connect')).muse2api_pending_connect;
+      if (!Number.isFinite(latest?.expires_at) || latest.expires_at <= Date.now()) {
+        await chrome.storage.local.remove('muse2api_pending_connect');
+        pendingConnect = null;
+        return log(t('Conexão temporária expirada. Volte ao Estúdio e clique novamente em “Conectar conta”.'), 'bad');
+      }
+      if (latest.ticket !== pending.ticket) {
+        return log(t('Conexão temporária mudou. Feche e abra novamente o complemento.'), 'bad');
+      }
+      pending = latest;
+      pendingConnect = latest;
+    }
+
     log(t('读到 {n} 条 Cookie，正在上传到 {base} …', { n: names.length, base }));
 
     const endpoint = pending ? '/admin/accounts/connect-ticket' : '/admin/accounts';
