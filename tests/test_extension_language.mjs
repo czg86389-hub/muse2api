@@ -15,7 +15,8 @@ function languageFixture(language, saved = null) {
     document,
     navigator: {language},
     localStorage: {getItem: () => saved, setItem() {}},
-    chrome: {storage: {local: {get: async () => ({}), set: async () => {}, remove: async () => {}}},
+    chrome: {runtime: {getManifest: () => ({version: '1.0.5'})},
+             storage: {local: {get: async () => ({}), set: async () => {}, remove: async () => {}}},
              tabs: {query: async () => []}},
   });
   vm.runInContext(source, context);
@@ -27,6 +28,7 @@ function languageFixture(language, saved = null) {
   assert.equal(vm.runInContext('LANG', f.context), 'pt');
   assert.equal(f.document.documentElement.lang, 'pt-BR');
   assert.equal(f.element('langSel').value, 'pt');
+  assert.equal(f.element('extensionVersion').textContent, 'v1.0.5');
 assert.equal(vm.runInContext("t('Muse2API Cookie 导入')", f.context), 'Importação de Cookies do Muse2API');
   assert.equal(vm.runInContext("t('正在读取当前{window}窗口的 muse.ai Cookie…', {window:'normal'})", f.context),
     'Lendo os cookies do muse.ai desta janela normal…');

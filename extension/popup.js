@@ -9,6 +9,9 @@
 const $ = (id) => document.getElementById(id);
 const STORE = 'muse2api_ext_cfg';
 
+const manifestVersion = chrome.runtime?.getManifest?.().version;
+if (manifestVersion) $('extensionVersion').textContent = `v${manifestVersion}`;
+
 const ESSENTIAL = ['hatch_sess'];
 
 /* ================= 界面语言 / UI language =================
