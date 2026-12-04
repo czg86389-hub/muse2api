@@ -6,7 +6,8 @@ const source = fs.readFileSync(new URL('../extension/popup.js', import.meta.url)
 const cookie = (value, extra = {}) => ({name: 'hatch_sess', value, domain: '.muse.ai', path: '/', httpOnly: true, ...extra});
 
 function fixture({incognito = false, tab = true, stores, cookies, language = 'zh-CN', pending = null,
-                  base = 'https://test.invalid', permissionGranted = true} = {}) {
+                  base = 'https://test.invalid', permissionGranted = true, onPermission} = {}) {
+  let currentPending = pending;
   const active = tab ? {id: 27, incognito} : undefined;
   const storeId = incognito ? 'private-7' : 'regular-3';
   const calls = {reads: [], uploads: [], removed: [], saved: [], permissionRequests: [], order: []};
@@ -24,9 +25,16 @@ function fixture({incognito = false, tab = true, stores, cookies, language = 'zh
       permissions: {request: async value => {
         calls.permissionRequests.push(Array.from(value.origins));
         calls.order.push('permission');
+        if (onPermission) await onPermission(value => { currentPending = value; });
         return permissionGranted;
       }},
-      storage: {local: {get: async () => ({muse2api_pending_connect: pending}), set: async value => calls.saved.push(value), remove: async key => calls.removed.push(key)}},
+      storage: {local: {get: async () => {
+        calls.order.push('storage');
+        return {muse2api_pending_connect: currentPending};
+      }, set: async value => calls.saved.push(value), remove: async key => {
+        calls.removed.push(key);
+        if (key === 'muse2api_pending_connect') currentPending = null;
+      }}},
       tabs: {query: async () => active ? [active] : []},
       cookies: {
         getAllCookieStores: async () => stores ?? [
@@ -82,11 +90,14 @@ for (const options of [{tab: false}, {stores: [{id: 'wrong-default', tabIds: [99
 {
   const f = fixture({incognito: true, cookies: [cookie('httpOnly%3Afixture%2Bvalue', {expirationDate:2000000000})]});
   await f.ready();
+  f.calls.order.length = 0;
   await f.run('run()');
   assert.equal(f.calls.uploads.length, 1, f.element('log').textContent);
   assert.equal(f.calls.uploads[0].body.cookies.hatch_sess, 'httpOnly%3Afixture%2Bvalue');
   assert.equal(f.calls.uploads[0].request.redirect, 'error', 'cookie uploads must not follow redirects');
   assert.deepEqual(f.calls.permissionRequests[0], ['https://test.invalid/*']);
+  assert.equal(f.calls.order[0], 'permission', 'request HTTPS permission directly from the click before the first async storage read');
+  assert.equal(f.calls.order[1], 'storage');
   assert.ok(f.calls.order.indexOf('permission') < f.calls.order.indexOf('cookies'),
             'obtain destination access before reading Muse cookies');
   assert.equal(f.calls.uploads[0].body.expires.hatch_sess, 2000000000);
@@ -120,6 +131,9 @@ for (const options of [{tab: false}, {cookies: [cookie('')]}]) {
   assert.equal(f.calls.permissionRequests.length, 0, 'loopback hosts are pre-authorized by the minimal manifest scope');
   assert.deepEqual(f.calls.removed, ['muse2api_pending_connect']);
   assert.equal(f.calls.saved[0].muse2api_ext_cfg.key, '', 'ticket import must clear any previously stored permanent key');
+  await f.run('run()');
+  assert.equal(f.calls.uploads.filter(call => call.url.endsWith('/accounts/connect-ticket')).length, 1,
+               'a consumed one-time ticket cannot be reused by clicking again');
   checks++;
 }
 {
@@ -130,6 +144,20 @@ for (const options of [{tab: false}, {cookies: [cookie('')]}]) {
   assert.deepEqual(f.calls.removed, ['muse2api_pending_connect']);
   assert.match(f.element('log').textContent, /Conexão temporária expirada/);
   assert.doesNotMatch(f.element('log').textContent, /API Key/);
+  checks++;
+}
+for (const change of [
+  {ticket: 'replacement-ticket', expires_at: Date.now() + 60_000, message: /Conexão temporária mudou/},
+  {ticket: 'one-time-ticket', expires_at: Date.now() - 1, message: /Conexão temporária expirada/},
+]) {
+  const pending = {ticket: 'original-ticket', base: 'https://test.invalid', expires_at: Date.now() + 60_000};
+  const f = fixture({pending, onPermission: async replace => replace({...pending, ...change})});
+  await f.ready();
+  await f.run('run()');
+  assert.equal(f.calls.reads.length, 0, 'revalidate a one-time ticket after permission UI returns');
+  assert.equal(f.calls.uploads.length, 0, 'never upload cookies with a changed or expired ticket');
+  assert.match(f.element('log').textContent, change.message);
+  if (change.expires_at <= Date.now()) assert.deepEqual(f.calls.removed, ['muse2api_pending_connect']);
   checks++;
 }
 {

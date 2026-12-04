@@ -8,6 +8,10 @@
 
 const $ = (id) => document.getElementById(id);
 const STORE = 'muse2api_ext_cfg';
+let pendingConnect = null;
+
+// Keep the action unavailable until the saved destination/ticket is loaded.
+$('go').disabled = true;
 
 const manifestVersion = chrome.runtime?.getManifest?.().version;
 if (manifestVersion) $('extensionVersion').textContent = `v${manifestVersion}`;
@@ -78,6 +82,10 @@ const I18N_EN = {
   'Use somente o endereço principal do serviço, sem caminho ou parâmetros.': 'Enter only the service root address, without a path or parameters.',
   'Endereços fora deste computador precisam usar HTTPS.': 'Service addresses outside this computer must use HTTPS.',
   'Permissão negada para o endereço do serviço. Nenhum cookie foi lido.': 'Permission denied for the service address. No cookies were read.',
+  'Conexão temporária expirada. Volte ao Estúdio e clique novamente em “Conectar conta”.': 'The temporary connection expired. Return to Studio and click “Connect account” again.',
+  'Conexão temporária mudou. Feche e abra novamente o complemento.': 'The temporary connection changed. Close and reopen the extension.',
+  'Conexão temporária chegou agora. Feche e abra novamente o complemento.': 'A temporary connection just arrived. Close and reopen the extension.',
+  'Falha ao carregar a configuração: {msg}': 'Could not load the configuration: {msg}',
 };
 
 /* 整句：中文 → Português (Brasil) */
@@ -226,6 +234,7 @@ async function allowDestination(base) {
 
 async function loadCfg() {
   const o = await chrome.storage.local.get([STORE, 'muse2api_pending_connect']);
+  pendingConnect = o.muse2api_pending_connect || null;
   const c = o[STORE] || {};
   if (c.base) $('base').value = c.base;
   if (c.key) $('key').value = c.key;
@@ -249,6 +258,7 @@ async function loadCfg() {
       }
     } catch (e) { /* 忽略 */ }
   }
+  $('go').disabled = false;
 }
 
 async function saveCfg({ clearKey = false } = {}) {
@@ -285,19 +295,16 @@ async function grabCookies() {
 }
 
 async function run() {
-  const saved = await chrome.storage.local.get('muse2api_pending_connect');
-  let pending = saved.muse2api_pending_connect;
-  if (pending && pending.expires_at <= Date.now()) {
-    await chrome.storage.local.remove('muse2api_pending_connect');
-    pending = null;
+  let pending = pendingConnect;
+  if (pending && (!Number.isFinite(pending.expires_at) || pending.expires_at <= Date.now())) {
+    pendingConnect = null;
+    void chrome.storage.local.remove('muse2api_pending_connect');
+    return log(t('Conexão temporária expirada. Volte ao Estúdio e clique novamente em “Conectar conta”.'), 'bad');
   }
   const base = normBase(pending?.base || $('base').value);
   const key = $('key').value.trim();
   const label = $('label').value.trim();
 
-  if (!pending && saved.muse2api_pending_connect) {
-    return log(t('Conexão temporária expirada. Volte ao Estúdio e clique novamente em “Conectar conta”.'), 'bad');
-  }
   if (!base) return log(t('请先填服务地址'), 'bad');
   if (!pending && !key) return log(t('请先填 API Key'), 'bad');
 
@@ -305,7 +312,26 @@ async function run() {
   log(t('正在读取 muse.ai 的 Cookie…'));
 
   try {
+    // Call permissions.request synchronously from the button click, before
+    // any storage/API await can consume Chrome's transient user activation.
     await allowDestination(base);
+    const saved = await chrome.storage.local.get('muse2api_pending_connect');
+    const currentPending = saved.muse2api_pending_connect;
+    if (pending && (!Number.isFinite(currentPending?.expires_at) || currentPending.expires_at <= Date.now())) {
+      await chrome.storage.local.remove('muse2api_pending_connect');
+      pendingConnect = null;
+      return log(t('Conexão temporária expirada. Volte ao Estúdio e clique novamente em “Conectar conta”.'), 'bad');
+    }
+    if (pending && currentPending?.ticket !== pending.ticket) {
+      return log(t('Conexão temporária mudou. Feche e abra novamente o complemento.'), 'bad');
+    }
+    if (pending) {
+      pending = currentPending;
+      pendingConnect = currentPending;
+    }
+    if (!pending && currentPending?.ticket) {
+      return log(t('Conexão temporária chegou agora. Feche e abra novamente o complemento.'), 'bad');
+    }
     const { cookies, expires, windowKind } = await grabCookies();
     const names = Object.keys(cookies);
     if (!names.length) {
@@ -348,7 +374,10 @@ async function run() {
     }
 
     const a = (data.added && data.added[0]) || {};
-    if (pending) await chrome.storage.local.remove('muse2api_pending_connect');
+    if (pending) {
+      await chrome.storage.local.remove('muse2api_pending_connect');
+      pendingConnect = null;
+    }
     await saveCfg({ clearKey: Boolean(pending) });
     log(t(data.relogin ? '✓ 已更新登录会话\n账号标签：{label}\n账号 ID：{id}\nCookie 条数：{count}\n有效期到：{expires}\n'
                        : '✓ 导入成功\n账号标签：{label}\n账号 ID：{id}\nCookie 条数：{count}\n有效期到：{expires}\n', {
@@ -372,4 +401,7 @@ async function run() {
 applyLang();
 $('langSel').addEventListener('change', (e) => setLang(e.target.value));
 $('go').addEventListener('click', run);
-const extensionReady = loadCfg();
+const extensionReady = loadCfg().catch((e) => {
+  $('go').disabled = false;
+  log(t('Falha ao carregar a configuração: {msg}', { msg: e && e.message ? e.message : String(e) }), 'bad');
+});
