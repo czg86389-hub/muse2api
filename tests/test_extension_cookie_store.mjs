@@ -106,6 +106,15 @@ for (const options of [{tab: false}, {cookies: [cookie('')]}]) {
   assert.equal(f.calls.saved[0].muse2api_ext_cfg.key, '', 'ticket import must clear any previously stored permanent key');
   checks++;
 }
+{
+  const f = fixture({pending: {ticket: 'expired-ticket', base: 'http://127.0.0.1:18610', expires_at: Date.now() - 1}});
+  await f.run('run()');
+  assert.equal(f.calls.uploads.length, 0, 'expired tickets must never be sent');
+  assert.deepEqual(f.calls.removed, ['muse2api_pending_connect']);
+  assert.match(f.element('log').textContent, /Conexão temporária expirada/);
+  assert.doesNotMatch(f.element('log').textContent, /API Key/);
+  checks++;
+}
 console.log(`PASS: ${checks} extension cookie-store, URL scope, duplicate precedence and import checks; no live cookies/network`);
 
 {

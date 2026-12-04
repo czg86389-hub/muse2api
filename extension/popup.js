@@ -203,9 +203,11 @@ async function run() {
   const key = $('key').value.trim();
   const label = $('label').value.trim();
 
+  if (!pending && saved.muse2api_pending_connect) {
+    return log(t('Conexão temporária expirada. Volte ao Estúdio e clique novamente em “Conectar conta”.'), 'bad');
+  }
   if (!base) return log(t('请先填服务地址'), 'bad');
   if (!pending && !key) return log(t('请先填 API Key'), 'bad');
-  if (!pending && saved.muse2api_pending_connect) return log(t('连接已过期，请回到 Estúdio 再点一次“连接账号”。'), 'bad');
 
   $('go').disabled = true;
   log(t('正在读取 muse.ai 的 Cookie…'));
