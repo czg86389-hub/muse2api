@@ -40,6 +40,7 @@ import re
 import queue
 import secrets
 import threading
+import tempfile
 import time
 import uuid
 import zipfile
@@ -244,6 +245,7 @@ GEN_LOCK = ConcurrencyLock(limit=CFG.max_concurrency)
 ACCOUNT_POOL = AccountPoolManager(store)
 IMAGE_TASK_LOCK = threading.Lock()
 CONNECT_TICKET_LOCK = threading.Lock()
+ENV_PERSIST_LOCK = threading.Lock()
 CONNECT_TICKETS: dict[str, dict] = {}
 CONNECT_TICKET_TTL_S = 600
 QUEUE_POLICY = QueuePolicy(os.path.join(CFG.data_dir, "generation-queue.json"))
@@ -2646,22 +2648,30 @@ def rotate_apikey(_=Depends(auth)):
 def _persist_env(key: str, value: str):
     """把配置写回 .env（保留其它行，原子替换）。"""
     path = os.path.join(CFG.base_dir, ".env")
-    try:
-        with open(path, encoding="utf-8") as f:
-            lines = f.read().splitlines()
-    except OSError:
-        lines = []
-    found = False
-    for i, ln in enumerate(lines):
-        if ln.strip().startswith(key + "="):
-            lines[i] = f"{key}={value}"
-            found = True
-    if not found:
-        lines.append(f"{key}={value}")
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines).strip() + "\n")
-    os.replace(tmp, path)
+    with ENV_PERSIST_LOCK:
+        try:
+            with open(path, encoding="utf-8") as f:
+                lines = f.read().splitlines()
+        except FileNotFoundError:
+            lines = []
+        found = False
+        for i, ln in enumerate(lines):
+            if ln.strip().startswith(key + "="):
+                lines[i] = f"{key}={value}"
+                found = True
+        if not found:
+            lines.append(f"{key}={value}")
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=CFG.base_dir,
+            prefix=".env.", suffix=".tmp", delete=False,
+        ) as tmp:
+            tmp.write("\n".join(lines).strip() + "\n")
+            tmp_path = tmp.name
+        try:
+            os.replace(tmp_path, path)
+        finally:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
 
 
 # ------------------------- 管理：Cookie 获取 -------------------------
@@ -3291,7 +3301,7 @@ async def _startup():
         new_key = "m2a_" + secrets.token_hex(24)
         CFG.api_key = new_key
         _persist_env("MUSE2API_KEY", new_key)
-        log.info("🔑 未检测到 MUSE2API_KEY，已自动生成初始密钥: %s", new_key)
+        log.info("🔑 未检测到 MUSE2API_KEY，已自动生成初始密钥")
     asyncio.create_task(_keepalive_loop())
 
 
