@@ -119,7 +119,17 @@ def _write(path: str, obj):
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(obj, f, ensure_ascii=False, indent=1)
-        os.replace(tmp, path)
+        deadline = time.monotonic() + 5.0
+        pause = 0.01
+        while True:
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(pause)
+                pause = min(pause * 2, 0.25)
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)

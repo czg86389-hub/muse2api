@@ -12,6 +12,7 @@ os.environ["MUSE2API_KEY"] = "test-only"
 import app
 from config import Config
 from store import Store
+import store as store_module
 
 assert os.path.abspath(app.CFG.base_dir) == os.path.abspath(_TEST_HOME.name)
 
@@ -25,6 +26,27 @@ def _cleanup_new_tasks(original):
         app.store.update_task(task_id, system_managed=False,
                               video_request_key=None, video_request_hash=None)
         app.store.delete_task(task_id)
+
+
+def test_atomic_json_write_retries_temporary_windows_permission_error():
+    real_replace = store_module.os.replace
+    attempts = 0
+
+    def replace_once_with_sharing_error(source, target):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise PermissionError("temporary sharing violation")
+        return real_replace(source, target)
+
+    with tempfile.TemporaryDirectory(prefix="muse-atomic-write-") as home:
+        target = os.path.join(home, "state.json")
+        with patch.object(store_module.os, "replace", side_effect=replace_once_with_sharing_error):
+            store_module._write(target, {"ok": True})
+
+        assert attempts == 2
+        with open(target, encoding="utf-8") as saved:
+            assert saved.read() == '{\n "ok": true\n}'
 
 
 def test_factory_video_request_pins_account_and_deduplicates():
