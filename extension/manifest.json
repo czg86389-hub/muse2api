@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "__MSG_extName__",
-  "version": "1.0.3",
+  "version": "1.0.5",
   "description": "__MSG_extDesc__",
   "default_locale": "zh_CN",
   "permissions": [
@@ -9,12 +9,19 @@
     "storage",
     "activeTab"
   ],
+  "background": { "service_worker": "background.js" },
+  "content_scripts": [{
+    "matches": ["http://127.0.0.1:8787/*"],
+    "js": ["connect-bridge.js"],
+    "run_at": "document_idle"
+  }],
   "host_permissions": [
     "https://muse.ai/*",
     "https://*.muse.ai/*",
-    "http://*/*",
-    "https://*/*"
+    "http://127.0.0.1/*",
+    "http://localhost/*"
   ],
+  "optional_host_permissions": ["https://*/*"],
   "action": {
     "default_title": "__MSG_extName__",
     "default_popup": "popup.html"

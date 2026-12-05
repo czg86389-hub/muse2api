@@ -32,6 +32,7 @@ wheels/
 # Runtime & User Data
 data/accounts.json
 data/tasks.json
+data/video-idempotency.json
 data/.installed_sha
 data/debug-*.json
 data/media/*
@@ -43,6 +44,7 @@ data/thumbnails/
 data/mail_accounts.txt
 chrome-profile/
 muse2api-profiles/
+muse-system-video-*/
 
 # Logs & Backups
 *.log

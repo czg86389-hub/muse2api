@@ -28,9 +28,14 @@ def main():
         assert len(names) == len(set(names)), "extension archive contains duplicate entries"
         assert all("\\" not in name for name in names), "ZIP paths must be portable"
         manifest = json.loads(archive.read("muse2api-extension/manifest.json"))
-        assert manifest["version"] == "1.0.3"
+        assert manifest["version"] == "1.0.5"
         assert manifest["name"] == "__MSG_extName__"
-        for locale in ("en", "zh_CN"):
+        assert manifest["host_permissions"] == [
+            "https://muse.ai/*", "https://*.muse.ai/*",
+            "http://127.0.0.1/*", "http://localhost/*",
+        ]
+        assert manifest["optional_host_permissions"] == ["https://*/*"]
+        for locale in ("en", "pt_BR", "zh_CN"):
             messages = json.loads(archive.read(
                 f"muse2api-extension/_locales/{locale}/messages.json"
             ))
