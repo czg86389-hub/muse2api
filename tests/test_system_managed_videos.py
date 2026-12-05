@@ -10,10 +10,21 @@ os.environ["MUSE2API_HOME"] = _TEST_HOME.name
 os.environ["MUSE2API_KEY"] = "test-only"
 
 import app
+from config import Config
+from store import Store
+
+assert os.path.abspath(app.CFG.base_dir) == os.path.abspath(_TEST_HOME.name)
 
 
 async def _inline_to_thread(func, *args, **kwargs):
     return func(*args, **kwargs)
+
+
+def _cleanup_new_tasks(original):
+    for task_id in set(app.store.tasks) - set(original):
+        app.store.update_task(task_id, system_managed=False,
+                              video_request_key=None, video_request_hash=None)
+        app.store.delete_task(task_id)
 
 
 def test_factory_video_request_pins_account_and_deduplicates():
@@ -42,8 +53,7 @@ def test_factory_video_request_pins_account_and_deduplicates():
         assert task["system_managed"] is True
         assert task["attempts"] == 0
     finally:
-        for task_id in set(app.store.tasks) - set(original_tasks):
-            app.store.delete_task(task_id)
+        _cleanup_new_tasks(original_tasks)
         app.store.delete_account(account["id"])
 
 
@@ -90,8 +100,7 @@ def test_idempotency_key_cannot_be_reused_for_different_video():
             else:
                 raise AssertionError("reused idempotency key with different payload was accepted")
     finally:
-        for task_id in set(app.store.tasks) - set(original_tasks):
-            app.store.delete_task(task_id)
+        _cleanup_new_tasks(original_tasks)
         app.store.delete_account(account["id"])
 
 
@@ -110,10 +119,23 @@ def test_idempotency_lookup_finds_task_after_lost_post_response():
              patch.object(app.asyncio, "to_thread", _inline_to_thread), \
              patch.object(app.threading, "Thread", NoStartThread):
             created = asyncio.run(app.create_video(request, **headers))
+            app.store.update_task(created["id"], status="completed", progress=100,
+                                  result={"url": "http://example.test/video.mp4"})
+            # Clearing visible history must retain a compact idempotency record.
+            app.store.clear_tasks()
+            repeated = asyncio.run(app.create_video(request, **headers))
+        assert repeated["id"] == created["id"]
+        assert repeated["status"] == "completed"
+        assert app.store.get_task(created["id"]) is None
+        key_hash = hashlib.sha256(headers["idempotency_key"].encode()).hexdigest()
+        tombstone = app.store.video_idempotency[key_hash]
+        assert "prompt" not in tombstone
+        assert app.Store(app.CFG).find_video_by_request_key(key_hash)["id"] == created["id"]
         found = app.find_video_by_idempotency("factory-lookup-key")
         assert found["id"] == created["id"]
-        assert found["status"] == "queued"
+        assert found["status"] == "completed"
         assert "video_request_key" not in found
+        assert app.get_video(created["id"])["status"] == "completed"
         try:
             app.find_video_by_idempotency("missing-key")
         except app.HTTPException as exc:
@@ -121,13 +143,13 @@ def test_idempotency_lookup_finds_task_after_lost_post_response():
         else:
             raise AssertionError("missing idempotency key unexpectedly matched a task")
     finally:
-        for task_id in set(app.store.tasks) - set(original_tasks):
-            app.store.delete_task(task_id)
+        _cleanup_new_tasks(original_tasks)
         app.store.delete_account(account["id"])
 
 
 def test_restart_marks_inflight_video_failed_but_keeps_idempotency_reconciliation():
     raw_key = "factory-restart-reconcile-key"
+    original_tasks = dict(app.store.tasks)
     task = app.store.create_task("video", "Scene interrupted by service restart")
     app.store.update_task(
         task["id"], status="processing", system_managed=True,
@@ -151,7 +173,74 @@ def test_restart_marks_inflight_video_failed_but_keeps_idempotency_reconciliatio
         assert response["status"] == "failed"
         assert "video_request_key" not in response
     finally:
-        app.store.delete_task(task["id"])
+        _cleanup_new_tasks(original_tasks)
+
+
+def test_idempotency_ledger_migrates_existing_tasks_and_fails_closed_if_corrupt():
+    with tempfile.TemporaryDirectory(prefix="muse-idempotency-migration-") as home:
+        cfg = Config(base_dir=home)
+        cfg.ensure_dirs()
+        store = Store(cfg)
+        raw_key = "migration-test-key"
+        key_hash = hashlib.sha256(raw_key.encode()).hexdigest()
+        task = store.create_task("video", "private prompt")
+        store.update_task(task["id"], status="completed", system_managed=True,
+                          video_request_key=key_hash,
+                          video_request_hash="migration-request-hash")
+        os.remove(cfg.video_idempotency_file)
+
+        migrated = Store(cfg)
+        tombstone = migrated.find_video_by_request_key(key_hash)
+        assert tombstone["id"] == task["id"]
+        migrated.clear_tasks()
+        assert "prompt" not in migrated.find_video_by_request_key(key_hash)
+
+        with open(cfg.video_idempotency_file, "w", encoding="utf-8") as ledger:
+            ledger.write("not json")
+        try:
+            Store(cfg)
+        except RuntimeError as exc:
+            assert "refusing unsafe retries" in str(exc)
+        else:
+            raise AssertionError("corrupt idempotency ledger was silently ignored")
+
+
+def test_clearing_history_keeps_system_video_that_is_still_running():
+    original_tasks = dict(app.store.tasks)
+    task = app.store.create_task("video", "in-flight request")
+    key_hash = hashlib.sha256(b"in-flight-key").hexdigest()
+    app.store.update_task(task["id"], status="processing", system_managed=True,
+                          video_request_key=key_hash,
+                          video_request_hash="in-flight-request-hash")
+    try:
+        assert app.store.delete_task(task["id"]) is False
+        app.store.clear_tasks()
+        assert app.store.get_task(task["id"])["status"] == "processing"
+    finally:
+        _cleanup_new_tasks(original_tasks)
+
+
+def test_system_managed_video_does_not_use_account_during_video_limit_cooldown():
+    account = app.store.add_account({"hatch_sess": "session-cooldown"})
+    app.store.update_account(account["id"], espera_ate=int(app.time.time()) + 3600)
+    generated = []
+    try:
+        with patch.object(app.engine, "generate", side_effect=lambda *a, **k: generated.append(True)):
+            try:
+                app._run_generation_locked("scene", "video", 30,
+                                           account_id=account["id"],
+                                           retry_failed=False)
+            except app.MuseGenerationError as exc:
+                assert "冷却" in str(exc)
+            else:
+                raise AssertionError("video generation ignored account cooldown")
+        assert generated == []
+        # Non-video operations can still lease the pinned account.
+        leased = app.ACCOUNT_POOL.acquire(account_id=account["id"], timeout=0.1)
+        assert leased["id"] == account["id"]
+        app.ACCOUNT_POOL.release(account["id"])
+    finally:
+        app.store.delete_account(account["id"])
 
 
 def test_account_status_exposes_busy_without_session_data():
@@ -247,6 +336,9 @@ def test_short_lived_connect_ticket_imports_one_session_once():
 
 def test_relogin_ticket_replaces_existing_session_without_adding_account():
     account = app.store.add_account({"hatch_sess": "old-session"}, "Existing")
+    cooldown_until = int(app.time.time()) + 3600
+    app.store.update_account(account["id"], espera_ate=cooldown_until,
+                             espera_motivo="test cooldown")
     ticket = app.issue_account_relogin_ticket(account["id"])["ticket"]
     request = app.AccountRequest(cookies={"hatch_sess": "new-session"})
     async def verified(_aid, _=True): return {"ok": True}
@@ -271,6 +363,7 @@ def test_relogin_ticket_replaces_existing_session_without_adding_account():
         assert result["session_verified"] is True
         assert result["added"][0]["id"] == account["id"]
         assert updated["cookies"]["hatch_sess"] == "new-session"
+        assert updated["espera_ate"] == cooldown_until
         assert len(app.store.accounts) == before
     finally:
         app.store.delete_account(account["id"])

@@ -99,6 +99,19 @@ def _read(path: str, default):
         return default
 
 
+def _read_video_idempotency(path: str) -> dict:
+    if not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError("video idempotency ledger is unreadable; refusing unsafe retries") from exc
+    if not isinstance(data, dict):
+        raise RuntimeError("video idempotency ledger has an invalid shape; refusing unsafe retries")
+    return data
+
+
 def _write(path: str, obj):
     d = os.path.dirname(path)
     os.makedirs(d, exist_ok=True)
@@ -121,7 +134,28 @@ class Store:
             if _is_pos(ce.get("hatch_vml")):
                 a["expires_at"] = int(ce["hatch_vml"])
         self.tasks: dict[str, dict] = _read(cfg.tasks_file, {})
+        self.video_idempotency: dict[str, dict] = _read_video_idempotency(cfg.video_idempotency_file)
+        ledger_changed = False
+        for task in self.tasks.values():
+            ledger_changed = self._remember_video_idempotency(task, persist=False) or ledger_changed
+        if ledger_changed:
+            _write(cfg.video_idempotency_file, self.video_idempotency)
         self._reconciliar_uso_video_gerenciado()
+
+    def _remember_video_idempotency(self, task: dict, persist: bool = True) -> bool:
+        key = task.get("video_request_key")
+        if not (task.get("system_managed") and key and task.get("video_request_hash")):
+            return False
+        fields = ("id", "status", "progress", "created_at", "updated_at", "error",
+                  "account", "attempts", "url", "video", "result",
+                  "video_request_key", "video_request_hash", "kind", "system_managed")
+        record = {name: copy.deepcopy(task[name]) for name in fields if name in task}
+        changed = self.video_idempotency.get(key) != record
+        if changed:
+            self.video_idempotency[key] = record
+            if persist:
+                _write(self.cfg.video_idempotency_file, self.video_idempotency)
+        return changed
 
     @staticmethod
     def _e_tarefa_de_video_gerenciada(task: dict) -> bool:
@@ -411,6 +445,7 @@ class Store:
             t.update(kw)
             t["updated_at"] = int(time.time())
             _write(self.cfg.tasks_file, self.tasks)
+            self._remember_video_idempotency(t)
             if self._registrar_resultado_video_gerenciado(tid, t):
                 _write(self.cfg.accounts_file, self.accounts)
             return t
@@ -423,6 +458,16 @@ class Store:
         with _LOCK:
             task = next((item for item in self.tasks.values()
                          if item.get("video_request_key") == key_hash), None)
+            task = task or self.video_idempotency.get(key_hash)
+            return copy.deepcopy(task) if task else None
+
+    def find_video_by_task_id(self, task_id: str) -> dict | None:
+        with _LOCK:
+            task = self.tasks.get(task_id)
+            if task:
+                return copy.deepcopy(task)
+            task = next((item for item in self.video_idempotency.values()
+                         if item.get("id") == task_id), None)
             return copy.deepcopy(task) if task else None
 
     def managed_video_usage_24h(self, account_id: str, now: float | None = None) -> int:
@@ -452,7 +497,12 @@ class Store:
 
     def delete_task(self, tid: str) -> bool:
         with _LOCK:
-            if tid in self.tasks:
+            task = self.tasks.get(tid)
+            if task and task.get("system_managed") and task.get("video_request_key"):
+                if task.get("status") in {"queued", "processing"}:
+                    return False
+                self._remember_video_idempotency(task)
+            if task:
                 del self.tasks[tid]
                 _write(self.cfg.tasks_file, self.tasks)
                 return True
@@ -463,6 +513,12 @@ class Store:
             items = sorted(self.tasks.values(),
                            key=lambda t: t.get("created_at") or 0, reverse=True)
             keep_ids = {t["id"] for t in items[:keep]}
+            for task in self.tasks.values():
+                if (task.get("system_managed") and task.get("video_request_key")
+                        and task.get("status") in {"queued", "processing"}):
+                    keep_ids.add(task["id"])
+                else:
+                    self._remember_video_idempotency(task)
             removed = len(self.tasks) - len(keep_ids)
             self.tasks = {k: v for k, v in self.tasks.items() if k in keep_ids}
             _write(self.cfg.tasks_file, self.tasks)

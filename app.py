@@ -193,7 +193,8 @@ class AccountPoolManager:
 
     def acquire(self, account_id: str | None = None, preferred_id: str | None = None,
                 rotate: bool = True, force_rotate: bool = False,
-                timeout: float | None = 60.0, record_use: bool = True) -> dict:
+                timeout: float | None = 60.0, record_use: bool = True,
+                respect_video_cooldown: bool = False) -> dict:
         deadline = None if timeout is None else time.monotonic() + timeout
         with self.cond:
             while True:
@@ -205,6 +206,10 @@ class AccountPoolManager:
                     acc = self.store.get_account(account_id)
                     if not acc or not acc.get("enabled", True):
                         raise MuseAuthError(f"指定账号 {account_id} 不存在或已禁用")
+                    wait_until = int(acc.get("espera_ate") or 0)
+                    if respect_video_cooldown and wait_until > time.time():
+                        raise MuseGenerationError(
+                            f"指定账号处于限额冷却中，预计 {wait_until} 后可重试")
                     if account_id not in self.busy_accounts:
                         self.busy_accounts.add(account_id)
                         return acc
@@ -1321,7 +1326,8 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
         remaining = max(0.001, queue_timeout - queued) if queue_timeout else None
         t0 = time.monotonic()
         try:
-            return ACCOUNT_POOL.acquire(timeout=remaining, **kwargs)
+            return ACCOUNT_POOL.acquire(timeout=remaining,
+                                        respect_video_cooldown=(kind == "video"), **kwargs)
         finally:
             waited = time.monotonic() - t0
             queued += waited
@@ -1735,14 +1741,14 @@ async def create_video(req: VideoRequest,
         sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     with IMAGE_TASK_LOCK:
         if key_hash:
-            for existing in store.tasks.values():
-                if existing.get("video_request_key") == key_hash:
-                    if existing.get("video_request_hash") != request_hash:
-                        raise HTTPException(409, "Idempotency-Key reused with different request")
-                    return {"id": existing["id"], "task_id": existing["id"],
-                            "object": "video.task", "status": existing["status"],
-                            "progress": existing.get("progress", 0),
-                            "created_at": existing["created_at"]}
+            existing = store.find_video_by_request_key(key_hash)
+            if existing:
+                if existing.get("video_request_hash") != request_hash:
+                    raise HTTPException(409, "Idempotency-Key reused with different request")
+                return {"id": existing["id"], "task_id": existing["id"],
+                        "object": "video.task", "status": existing["status"],
+                        "progress": existing.get("progress", 0),
+                        "created_at": existing["created_at"]}
         if sum(t.get("kind") == "video" and t.get("status") in ("queued", "processing")
                for t in store.tasks.values()) >= 8:
             raise HTTPException(429, "Video queue is full; retry later")
@@ -1813,7 +1819,7 @@ def find_video_by_idempotency(idempotency_key: str = Header(..., alias="Idempote
 @app.get("/v1/videos/{task_id}")
 @app.get("/v1/videos/generations/{task_id}")
 def get_video(task_id: str, _=Depends(auth)):
-    t = store.get_task(task_id)
+    t = store.find_video_by_task_id(task_id)
     if not t:
         raise HTTPException(404, "task 不存在")
     out = dict(t)
@@ -2363,7 +2369,7 @@ async def add_account_with_connect_ticket(req: AccountRequest,
                 CONNECT_TICKETS.pop(connect_ticket, None)
                 account = store.update_account(
                     account_id, cookies=req.cookies, ok=None, note="session updated",
-                    expiry_anchor=int(now), cookies_exp=req.expires, espera_ate=0)
+                    expiry_anchor=int(now), cookies_exp=req.expires)
         else:
             CONNECT_TICKETS.pop(connect_ticket, None)
             account = store.add_account(req.cookies, req.label, cookies_exp=req.expires)
@@ -2720,6 +2726,12 @@ def admin_tasks(limit: int = 50, _=Depends(auth)):
 
 @app.delete("/admin/tasks/{tid}")
 def del_task(tid: str, _=Depends(auth)):
+    task = store.get_task(tid)
+    if not task:
+        raise HTTPException(404, "任务不存在")
+    if (task.get("system_managed") and task.get("video_request_key")
+            and task.get("status") in {"queued", "processing"}):
+        raise HTTPException(409, "系统视频任务保留为幂等记录，不能单独删除")
     if not store.delete_task(tid):
         raise HTTPException(404, "任务不存在")
     return {"deleted": True}
