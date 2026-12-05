@@ -5,16 +5,41 @@ import os
 import tempfile
 from unittest.mock import patch
 
-_TEST_HOME = tempfile.TemporaryDirectory(prefix="muse-system-video-")
-os.environ["MUSE2API_HOME"] = _TEST_HOME.name
-os.environ["MUSE2API_KEY"] = "test-only"
+import pytest
 
-import app
+# Import the service with a disposable default home if this is the first test
+# module to import it. Restore both variables immediately to avoid affecting
+# configuration created by other tests.
+_env_before_import = {
+    key: (key in os.environ, os.environ.get(key))
+    for key in ("MUSE2API_HOME", "MUSE2API_KEY")
+}
+_IMPORT_HOME = tempfile.TemporaryDirectory(prefix="muse-system-video-")
+try:
+    os.environ["MUSE2API_HOME"] = _IMPORT_HOME.name
+    os.environ["MUSE2API_KEY"] = "test-only"
+    import app
+finally:
+    for key, (was_set, value) in _env_before_import.items():
+        if was_set:
+            os.environ[key] = value
+        else:
+            os.environ.pop(key, None)
+
 from config import Config
 from store import Store
 import store as store_module
 
-assert os.path.abspath(app.CFG.base_dir) == os.path.abspath(_TEST_HOME.name)
+
+@pytest.fixture(autouse=True)
+def isolate_service_state(tmp_path, monkeypatch):
+    cfg = Config(base_dir=str(tmp_path))
+    cfg.ensure_dirs()
+    isolated_store = Store(cfg)
+    monkeypatch.setattr(app, "CFG", cfg)
+    monkeypatch.setattr(app, "store", isolated_store)
+    monkeypatch.setattr(app, "ACCOUNT_POOL", app.AccountPoolManager(isolated_store))
+    monkeypatch.setattr(app, "CONNECT_TICKETS", {})
 
 
 async def _inline_to_thread(func, *args, **kwargs):
