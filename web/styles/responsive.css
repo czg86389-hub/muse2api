@@ -1,0 +1,41 @@
+  /* ---------- 移动端 / 窄屏适配 ---------- */
+  @media (max-width:1180px){
+    .stats{grid-template-columns:repeat(auto-fit,minmax(160px,1fr))}
+    .step-split{grid-template-columns:28px minmax(0,1fr)}
+    .step-split>.step-visual{grid-column:2;max-width:340px}
+  }
+  @media (max-width:1024px){
+    .settings-grid{grid-template-columns:1fr}
+    .add-acc-grid{grid-template-columns:1fr}
+  }
+  @media (max-width:960px){
+    .app-shell{flex-direction:column;min-height:auto}
+    aside.sidebar{
+      position:static;width:100%;height:auto;flex:none;
+      border-right:0;border-bottom:1px solid var(--line);
+      padding:8px 12px;background:rgba(12,18,32,.9)
+    }
+    .nav-group{display:none}
+    nav.tabs{flex-direction:row;flex-wrap:nowrap;overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none;gap:6px}
+    nav.tabs::-webkit-scrollbar{display:none}
+    nav.tabs button{width:auto;flex:0 0 auto;padding:8px 12px;font-size:13px}
+  }
+  @media (max-width:768px){
+    .hwrap{gap:10px;padding:10px 12px}
+    .pills{margin-left:0;width:100%}
+    .keybox{flex:1 1 200px}
+    main{padding:12px}
+    .card{padding:12px}
+    .banner{padding:12px}
+    .banner>div{min-width:0!important}
+    .copyline{flex-wrap:wrap}
+    .copyline input{min-width:0}
+    .stat{padding:12px 14px}
+    .stat .v{font-size:21px}
+    .row>div{min-width:min(170px,100%)}
+    #toasts{left:12px;right:12px;bottom:12px;align-items:stretch}
+    .toast{max-width:none}
+  }
+  @media (prefers-reduced-motion:reduce){
+    *,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}
+  }

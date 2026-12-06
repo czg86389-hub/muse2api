@@ -1,0 +1,111 @@
+  <!-- ==================== 任务记录 ==================== -->
+  <section class="tab" id="tab-tasks">
+    <div class="page-head">
+      <div class="page-head-ic" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+      </div>
+      <div>
+        <h1>任务记录</h1>
+        <p class="page-sub">查看图片与视频生成任务的执行状态、耗时与结果。</p>
+      </div>
+    </div>
+
+    <div class="stats">
+      <div class="stat b">
+        <div class="stat-ic" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+        </div>
+        <div class="stat-body"><div class="k">总任务数</div><div class="v" id="tTotal">0</div></div>
+      </div>
+      <div class="stat g">
+        <div class="stat-ic" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+        </div>
+        <div class="stat-body"><div class="k">已完成</div><div class="v" id="tDone">0</div></div>
+      </div>
+      <div class="stat c">
+        <div class="stat-ic" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+        </div>
+        <div class="stat-body"><div class="k">处理中</div><div class="v" id="tRun">0</div></div>
+      </div>
+      <div class="stat y">
+        <div class="stat-ic" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>
+        </div>
+        <div class="stat-body"><div class="k">排队中</div><div class="v" id="tQueue">0</div></div>
+      </div>
+      <div class="stat r">
+        <div class="stat-ic" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </div>
+        <div class="stat-body"><div class="k">失败</div><div class="v" id="tFail">0</div></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-bar">
+        <div class="card-bar-left">
+          <h3 style="margin:0">
+            <svg class="h-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
+            生成任务记录 <span class="tag" id="taskCount">0</span>
+          </h3>
+        </div>
+        <div class="card-bar-right">
+          <button class="ghost mini act-btn" onclick="loadTasks()">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+            <span>刷新</span>
+          </button>
+          <button class="danger mini" onclick="clearTasks()">清空全部</button>
+        </div>
+      </div>
+      <div class="hint">生视频是异步任务，状态会从 queued → processing → succeeded / failed。</div>
+
+      <div class="filter-bar">
+        <div class="search-box">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          <input type="text" id="taskSearch" placeholder="搜索任务 ID、提示词…" oninput="onTaskFilterChange()">
+        </div>
+        <select id="taskStatusFilter" class="filter-sel" onchange="onTaskFilterChange()" aria-label="按状态筛选">
+          <option value="">状态：全部</option>
+          <option value="succeeded">已完成</option>
+          <option value="processing">处理中</option>
+          <option value="queued">排队中</option>
+          <option value="failed">失败</option>
+        </select>
+        <select id="taskKindFilter" class="filter-sel" onchange="onTaskFilterChange()" aria-label="按类型筛选">
+          <option value="">类型：全部</option>
+          <option value="video">视频</option>
+          <option value="image">图片</option>
+        </select>
+        <div class="date-range">
+          <input type="date" id="taskDateFrom" onchange="onTaskFilterChange()" aria-label="开始日期">
+          <span class="date-sep">—</span>
+          <input type="date" id="taskDateTo" onchange="onTaskFilterChange()" aria-label="结束日期">
+        </div>
+        <button type="button" class="ghost mini" id="taskFilterReset" style="display:none" onclick="resetTaskFilters()">重置</button>
+      </div>
+
+      <div class="tblwrap"><table>
+        <thead><tr>
+          <th>任务 ID</th><th>类型</th><th>提示词</th><th>状态</th>
+          <th>耗时</th>
+          <th><button type="button" class="th-sort" id="taskSortBtn" onclick="toggleTaskSort()">创建时间 <span id="taskSortArrow">↓</span></button></th>
+          <th>结果 / 错误</th><th>操作</th>
+        </tr></thead>
+        <tbody id="taskBody"><tr><td colspan="8" class="empty">加载中…</td></tr></tbody>
+      </table></div>
+
+      <div class="pager-bar" id="taskPager">
+        <div class="pager-info" id="taskPagerInfo">共 0 条任务</div>
+        <div class="pager-ctrl">
+          <div class="pager-btns" id="taskPagerBtns"></div>
+          <select id="taskPageSize" class="filter-sel pager-size" onchange="onTaskPageSizeChange()" aria-label="每页条数">
+            <option value="10">10 条/页</option>
+            <option value="20" selected>20 条/页</option>
+            <option value="50">50 条/页</option>
+          </select>
+        </div>
+      </div>
+    </div>
+  </section>

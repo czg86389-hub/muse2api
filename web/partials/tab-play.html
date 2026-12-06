@@ -1,0 +1,30 @@
+  <!-- ==================== 接口测试 ==================== -->
+  <section class="tab" id="tab-play">
+    <div class="card">
+      <h3>在线生图测试 <span class="tag">POST /v1/images/generations</span></h3>
+      <div class="hint">真实调用 muse.ai 生成，图片约 10–30 秒返回。</div>
+      <div class="row">
+        <div style="flex:3"><label>提示词</label>
+          <input type="text" id="imgPrompt" value="一只戴宇航头盔的柴犬，赛博朋克风格，霓虹灯背景"></div>
+        <div style="max-width:140px"><label>比例</label>
+          <select id="imgSize"><option>1:1</option><option>16:9</option><option>9:16</option><option>4:3</option><option>3:4</option></select></div>
+      </div>
+      <div style="margin-top:12px"><button class="primary-lg" id="imgBtn" onclick="runImage()">开始生成图片</button></div>
+      <div class="result" id="imgRes"></div>
+    </div>
+
+    <div class="card">
+      <h3>在线生视频测试 <span class="tag">POST /v1/videos</span></h3>
+      <div class="hint">异步任务，一般 60–120 秒完成，页面会自动轮询进度。</div>
+      <div class="row">
+        <div style="flex:3"><label>提示词</label>
+          <input type="text" id="vidPrompt" value="一只橙色小猫在草地上慢慢走动，阳光明媚"></div>
+        <div style="max-width:110px"><label>时长(秒)</label>
+          <input type="number" id="vidDur" value="5" min="1" max="30"></div>
+        <div style="max-width:140px"><label>比例</label>
+          <select id="vidSize"><option>16:9</option><option>9:16</option><option>1:1</option></select></div>
+      </div>
+      <div style="margin-top:12px"><button class="primary-lg" id="vidBtn" onclick="runVideo()">开始生成视频</button></div>
+      <div class="result" id="vidRes"></div>
+    </div>
+  </section>
