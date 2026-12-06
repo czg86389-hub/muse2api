@@ -1,4 +1,20 @@
   /* ---------- 移动端 / 窄屏适配 ---------- */
+  @media (max-width:1480px){
+    aside.sidebar{flex:0 0 184px;width:184px;padding:14px 10px 20px}
+    th,td{padding:9px 7px}
+    .acts{gap:4px}
+    .act-btn{padding:4px 7px!important;gap:3px}
+    .badge{padding:2px 7px;font-size:11px}
+    .proxy-summary{max-width:140px}
+  }
+  @media (max-width:1360px){
+    aside.sidebar{flex:0 0 172px;width:172px;padding:12px 8px 18px}
+    th,td{padding:8px 6px;font-size:12.5px}
+    th{font-size:11.5px}
+    .act-btn svg{display:none}
+    .act-btn{padding:4px 6px!important;font-size:11.5px!important}
+    .more-trigger{padding:4px 6px!important}
+  }
   @media (max-width:1180px){
     .stats{grid-template-columns:repeat(auto-fit,minmax(160px,1fr))}
     .step-split{grid-template-columns:28px minmax(0,1fr)}
