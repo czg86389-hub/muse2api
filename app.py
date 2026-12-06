@@ -1761,6 +1761,31 @@ def get_video(task_id: str, _=Depends(auth)):
     return out
 
 
+@app.get("/v1/videos/{task_id}/content")
+@app.head("/v1/videos/{task_id}/content")
+def get_video_content(task_id: str, _=Depends(auth)):
+    """OpenAI Videos 兼容取片：把任务结果作为 video/mp4 流返回。
+
+    网关（New API / One API 等）在拿不到上游直链时，会退回到
+    `GET /v1/videos/{task_id}/content`；补上这个路由后，网关即可代理成片，
+    不必再把结果地址写回它自己的 /content（那会形成 410 代理回环）。
+    """
+    t = store.get_task(task_id)
+    if not t:
+        raise HTTPException(404, "task 不存在")
+    result = t.get("result") if isinstance(t.get("result"), dict) else {}
+    url = t.get("url") or result.get("url") or ""
+    name = result.get("filename") or os.path.basename(str(url).split("?", 1)[0])
+    name = os.path.basename(str(name or ""))
+    if not name:
+        raise HTTPException(404, "该任务还没有可用的视频文件")
+    path = os.path.join(CFG.media_dir, name)
+    if not os.path.isfile(path):
+        raise HTTPException(404, "文件不存在")
+    return FileResponse(path, media_type="video/mp4", filename=name,
+                        headers={"Cache-Control": "private, no-store"})
+
+
 # ------------------------- 对话（OpenAI 兼容） -------------------------
 def _sse(obj: dict) -> str:
     return "data: " + json.dumps(obj, ensure_ascii=False) + "\n\n"
