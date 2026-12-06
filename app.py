@@ -1773,6 +1773,8 @@ def get_video_content(task_id: str, _=Depends(auth)):
     t = store.get_task(task_id)
     if not t:
         raise HTTPException(404, "task 不存在")
+    if t.get("kind") and t.get("kind") != "video":
+        raise HTTPException(404, "该任务不是视频任务")
     result = t.get("result") if isinstance(t.get("result"), dict) else {}
     url = t.get("url") or result.get("url") or ""
     name = result.get("filename") or os.path.basename(str(url).split("?", 1)[0])

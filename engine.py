@@ -1994,6 +1994,7 @@ class MuseEngine:
         os.makedirs(self.cfg.profile_dir, exist_ok=True)
         upload_dir = tempfile.mkdtemp(prefix="muse2api-refs-", dir=self.cfg.profile_dir)
         hashes = set()
+        file_paths = []
         try:
             for index, data, mime in files:
                 path = os.path.join(
@@ -2001,27 +2002,44 @@ class MuseEngine:
                 with open(path, "wb") as f:
                     f.write(data)
                 hashes.add(hashlib.sha256(data).hexdigest())
-                self._set_input_files([path])
-                time.sleep(0.35)
-        except MuseGenerationError:
-            shutil.rmtree(upload_dir, ignore_errors=True)
-            raise
+                file_paths.append(path)
         except Exception as e:
             shutil.rmtree(upload_dir, ignore_errors=True)
             raise MuseGenerationError("附加参考素材失败，已停止生成") from e
 
         try:
             # A remove button proves attachment presence, not upstream processing success.
-            deadline = time.monotonic() + 30.0
+            # Wait for each file to mount before feeding the next one so rapid consecutive
+            # DOM.setFileInputFiles calls do not overwrite React's in-flight upload state.
+            deadline = time.monotonic() + max(30.0, 15.0 * len(file_paths))
             attached_count = 0
-            while time.monotonic() < deadline:
-                attached_count = self.page.js(self._ATTACHED_COUNT_JS)
-                if int(attached_count or 0) >= len(files):
-                    break
-                time.sleep(0.3)
-            else:
-                raise MuseGenerationError(
-                    f"参考素材上传未确认（{int(attached_count or 0)}/{len(files)}），已停止生成")
+            for expected, path in enumerate(file_paths, 1):
+                try:
+                    self._set_input_files([path])
+                except MuseGenerationError:
+                    raise
+                except Exception as e:
+                    raise MuseGenerationError("附加参考素材失败，已停止生成") from e
+                retry_at = time.monotonic() + 8.0
+                retried = False
+                while time.monotonic() < deadline:
+                    attached_count = int(self.page.js(self._ATTACHED_COUNT_JS) or 0)
+                    if attached_count >= expected:
+                        break
+                    if not retried and time.monotonic() >= retry_at:
+                        retried = True
+                        try:
+                            self._set_input_files([path])
+                        except MuseGenerationError:
+                            raise
+                        except Exception as e:
+                            raise MuseGenerationError("附加参考素材失败，已停止生成") from e
+                    time.sleep(0.3)
+                else:
+                    raise MuseGenerationError(
+                        f"参考素材上传未确认（{attached_count}/{len(file_paths)}），已停止生成")
+                if expected < len(file_paths):
+                    time.sleep(0.25)
             time.sleep(0.5)
             return {"dir": upload_dir, "hashes": hashes}
         except Exception:

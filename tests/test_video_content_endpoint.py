@@ -46,6 +46,8 @@ with tempfile.TemporaryDirectory() as media:
         "task_missing_file": {"status": "completed", "result": {"filename": "gone.mp4"}},
         "task_traversal": {"status": "completed",
                            "result": {"filename": "../../etc/passwd"}},
+        "task_image": {"kind": "image", "status": "completed",
+                       "result": {"filename": "vid_1.mp4"}},
     }
 
     class Store:
@@ -68,7 +70,7 @@ with tempfile.TemporaryDirectory() as media:
         assert Path(resp.path) == Path(media, "vid_1.mp4"), (name, resp.path)
         assert Path(resp.path).read_bytes() == PAYLOAD, name
 
-    for name in ("task_pending", "task_no_file", "task_missing_file", "task_traversal", "nope"):
+    for name in ("task_pending", "task_no_file", "task_missing_file", "task_traversal", "task_image", "nope"):
         expect_404(name)
 
 print("PASS: video content endpoint serves the task result and rejects bad requests")
