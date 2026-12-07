@@ -1613,11 +1613,24 @@ class MuseEngine:
 
     def chat_stream(self, cookies: dict, prompt: str, expires: dict | None = None,
                     timeout: int | None = None, account_id: str | None = None,
-                    stop_event=None):
-        """发一条消息，流式 yield 增量文本。"""
+                    stop_event=None, reference_images: list[str] | None = None):
+        """发一条消息，流式 yield 增量文本。
+
+        reference_images 非空时先把图片附件传进输入框（复用生图的参考素材管线），
+        回复结束/中断后清理临时文件；纯文本调用保持原路径、零额外开销。
+        """
         timeout = int(timeout or getattr(self.cfg, "chat_timeout", 300))
         self.ensure_page(cookies, expires, account_id=account_id)
         self.reset_thread(for_chat=True)
+        refs = list(reference_images or [])
+        upload = self._attach_images(refs) if refs else None
+        try:
+            yield from self._chat_stream_turn(prompt, timeout, stop_event)
+        finally:
+            if upload:
+                shutil.rmtree(upload["dir"], ignore_errors=True)
+
+    def _chat_stream_turn(self, prompt: str, timeout: int, stop_event):
         base_agent, base_text, _ = self._poll_chat()
         self._send(prompt)
 
