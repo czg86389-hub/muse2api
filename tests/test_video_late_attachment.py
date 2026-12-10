@@ -67,15 +67,18 @@ def scenario(source, text, ready_at=25, timeout=90, later_text=None, stop_until=
 
 def cases(source):
     cn = "视频已生成，规格正好：720x1280 竖屏、时长 6 秒。 Video not found"
+    first_frame = "已按你本轮上传的那张图作为第一帧生成，未做任何后期处理。 已核对：720x1280，9:16 竖屏，时长 10.00 秒。"
     en = "The video has been generated successfully. Video not found"
     result = {}
-    for label, text in (("cn_claim", cn), ("cn_ready", "视频生成好了，时长6秒。"),
+    for label, text in (("cn_claim", cn), ("cn_claim_first_frame", first_frame),
+                        ("cn_ready", "视频生成好了，时长6秒。"),
                         ("cn_short", "已生成，等待附件加载。"),
                         ("en_claim", en), ("en_ready", "Your video is ready."),
                         ("verified_report", "verified generated artifact")):
         for delay in (15, 30, 60):
             result[f"{label}_{delay}"] = scenario(source, text, ready_at=delay)
     result["claim_no_attachment"] = scenario(source, cn, ready_at=None, timeout=45)
+    result["first_frame_no_attachment"] = scenario(source, first_frame, ready_at=None, timeout=45)
     result["claim_only_cover"] = scenario(source, cn, ready_at=None, timeout=45, cover=True)
     result["stop_lifecycle"] = scenario(source, cn, ready_at=30, stop_until=20)
     refusal = "视频没生成成功：你这个账号所在的国家/地区目前不支持视频生成。"
@@ -83,6 +86,9 @@ def cases(source):
     result["claim_then_refusal"] = scenario(source, cn, later_text=(12, refusal))
     for label, text in (
         ("negated_cn", "视频没有生成成功，请重新尝试。"),
+        ("first_frame_prompt_only", "已按你上传的那张图作为第一帧生成提示词。"),
+        ("first_frame_question", "是否已按你上传的那张图作为第一帧生成？"),
+        ("first_frame_delivery_failed", "已按你上传的那张图作为第一帧生成，但未能提供视频。"),
         ("negated_en", "The video has not been generated successfully. Please try again."),
         ("negated_contraction", "Your video hasn't been generated. Please try again."),
         ("negated_could_not", "The video could not be generated."),
@@ -105,7 +111,7 @@ def main():
         if name.startswith(("cn_claim_", "cn_ready_", "cn_short_", "en_claim_", "en_ready_", "verified_report_")):
             assert item["outcome"] == "video", (name, item)
             assert item["elapsed"] >= int(name.rsplit("_", 1)[1]), (name, item)
-        elif name in ("claim_no_attachment", "claim_only_cover"):
+        elif name in ("claim_no_attachment", "claim_only_cover", "first_frame_no_attachment"):
             assert item["outcome"] == "timeout" and 45 <= item["elapsed"] < 46, (name, item)
         elif name == "stop_lifecycle":
             assert item["outcome"] == "video" and item["elapsed"] >= 30, (name, item)
