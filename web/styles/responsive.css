@@ -1,0 +1,57 @@
+  /* ---------- 移动端 / 窄屏适配 ---------- */
+  @media (max-width:1480px){
+    aside.sidebar{flex:0 0 184px;width:184px;padding:14px 10px 20px}
+    th,td{padding:9px 7px}
+    .acts{gap:4px}
+    .act-btn{padding:4px 7px!important;gap:3px}
+    .badge{padding:2px 7px;font-size:11px}
+    .proxy-summary{max-width:140px}
+  }
+  @media (max-width:1360px){
+    aside.sidebar{flex:0 0 172px;width:172px;padding:12px 8px 18px}
+    th,td{padding:8px 6px;font-size:12.5px}
+    th{font-size:11.5px}
+    .act-btn svg{display:none}
+    .act-btn{padding:4px 6px!important;font-size:11.5px!important}
+    .more-trigger{padding:4px 6px!important}
+  }
+  @media (max-width:1180px){
+    .stats{grid-template-columns:repeat(auto-fit,minmax(160px,1fr))}
+    .step-split{grid-template-columns:28px minmax(0,1fr)}
+    .step-split>.step-visual{grid-column:2;max-width:340px}
+  }
+  @media (max-width:1024px){
+    .settings-grid{grid-template-columns:1fr}
+    .add-acc-grid{grid-template-columns:1fr}
+  }
+  @media (max-width:960px){
+    .app-shell{flex-direction:column;min-height:auto}
+    aside.sidebar{
+      position:static;width:100%;height:auto;flex:none;
+      border-right:0;border-bottom:1px solid var(--line);
+      padding:8px 12px;background:rgba(12,18,32,.9)
+    }
+    .nav-group{display:none}
+    nav.tabs{flex-direction:row;flex-wrap:nowrap;overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none;gap:6px}
+    nav.tabs::-webkit-scrollbar{display:none}
+    nav.tabs button{width:auto;flex:0 0 auto;padding:8px 12px;font-size:13px}
+  }
+  @media (max-width:768px){
+    .hwrap{gap:10px;padding:10px 12px}
+    .pills{margin-left:0;width:100%}
+    .keybox{flex:1 1 200px}
+    main{padding:12px}
+    .card{padding:12px}
+    .banner{padding:12px}
+    .banner>div{min-width:0!important}
+    .copyline{flex-wrap:wrap}
+    .copyline input{min-width:0}
+    .stat{padding:12px 14px}
+    .stat .v{font-size:21px}
+    .row>div{min-width:min(170px,100%)}
+    #toasts{left:12px;right:12px;bottom:12px;align-items:stretch}
+    .toast{max-width:none}
+  }
+  @media (prefers-reduced-motion:reduce){
+    *,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}
+  }

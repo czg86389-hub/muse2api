@@ -57,8 +57,8 @@ Extension 1.0.3 requires a manual reload in every browser profile. Update checks
 
 ## 🌟 核心特性
 
-- 💬 **标准对话接口（Chat Completions & Responses API）**
-  - 完全兼容 `/v1/chat/completions` 与新版 Codex 默认使用的 `/v1/responses` 标准协议。
+- 💬 **标准对话接口（Chat Completions、Responses & Anthropic Messages API）**
+  - 兼容 `/v1/chat/completions`、新版 Codex 默认使用的 `/v1/responses`，以及 Anthropic `/v1/messages`（纯文本对话，支持 `x-api-key` 鉴权；不支持结构化工具调用）。
   - 原生支持 SSE 流式打字机输出（`stream=True`）与同步完整返回，内置热标签页与 Noise WebSocket 隧道亲和复用，**连续对话首字延迟仅需 2~3 秒**。
   - 支持多轮对话上下文、System Prompt 设定。
   - 内置模型智能别名映射，`gpt-4o`、`gpt-5`、`claude-sonnet-4`、`deepseek-chat` 等常用模型名自动路由。
@@ -293,6 +293,7 @@ Authorization: Bearer <MUSE2API_KEY>
 ```http
 Authorization: Bearer <你的MUSE2API_KEY>
 ```
+也支持 Anthropic 协议客户端常用的 `x-api-key: <你的MUSE2API_KEY>` 请求头。
 
 ### 1. 对话补全（Chat Completions）
 
@@ -307,6 +308,32 @@ curl -X POST "http://localhost:18610/v1/chat/completions" \
     ],
     "stream": false
   }'
+```
+
+### 1.1 Anthropic Messages API（`/v1/messages`）
+
+提供 Anthropic `/v1/messages` 兼容端点，支持流式（SSE）与非流式返回，鉴权支持 `x-api-key` 或 `Authorization: Bearer` 请求头。
+
+> **能力边界说明**：与 `/v1/responses` 一致，`/v1/messages` **仅支持纯文本对话，不支持结构化工具调用**。请求中的历史 `tool_use` / `tool_result` 内容块仅会被扁平化为纯文本上下文，不会处理 `tools` 定义，输出也固定返回纯文本块（`text` / `text_delta`）与 `stop_reason: "end_turn"`。因此**不适用于依赖结构化 `tool_use` 闭环的 Agent 场景**（如 Claude Code / Cursor Agent 的工具执行流程），仅适合纯文本对话场景。
+
+```bash
+curl -X POST "http://localhost:18610/v1/messages" \
+  -H "x-api-key: m2a_your_secret_key" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "claude-sonnet-4",
+    "max_tokens": 1024,
+    "messages": [
+      {"role": "user", "content": "用三句话介绍 FastAPI"}
+    ],
+    "stream": false
+  }'
+```
+
+离线回归检查（无需真实账号与网络）：
+
+```bash
+python tests/test_anthropic_messages.py
 ```
 
 ### 2. 文生图（Image Generation）
@@ -413,6 +440,16 @@ curl -X POST "http://localhost:18610/v1/images/edits" \
   }
   ```
 
+- **第三步：取回成片（OpenAI Videos 兼容）**
+  ```bash
+  curl -L "http://localhost:18610/v1/videos/task_xyz789/content" \
+    -H "Authorization: Bearer m2a_your_secret_key" -o out.mp4
+  ```
+  返回 `video/mp4` 文件流，支持 `HEAD` 与 `Range`（可边下边播）。OpenAI Videos 客户端、
+  New API / One API 这类网关在拿不到上游直链时会退回请求这个地址；有这个路由之后网关
+  可以直接代理成片，不会再把结果地址写成它自己的 `/content`（那会形成代理回环，取片恒
+  返回 `410 Artifact content is no longer available`）。
+
 ---
 
 ## 🎞️ 参考素材：图片 / 视频 / 音频 / 文档
@@ -469,7 +506,7 @@ Nginx 反代需把 `client_max_body_size` 调到 200M 左右，否则大素材�
 | `MUSE2API_VIDEO_HEDGE_LEASE_TIMEOUT` | `5` | 第二路等待空闲账号的最长秒数，等不到就只跑一路 |
 | `MUSE2API_REF_IMAGE_LOCAL_FILES` | `0` | 默认禁止读取服务器本地路径；仅可信单用户部署可显式设为 `1` 恢复 |
 | `MUSE2API_REF_IMAGE_PRIVATE_FETCH` | `0` | 默认仅允许公网 URL，并逐跳检查 DNS/重定向、固定已检查 IP、不使用环境代理；显式设为 `1` 才允许私网/本机 URL |
-| `MUSE2API_ESTIMATE_USAGE` | `0` | 对话接口（chat / responses）的 `usage` 默认全 0（muse.ai 网页不给 token 数）；设为 `1` 时按字符粗估（CJK 每字 1，其余每 4 字符 1），并加响应头 `X-Muse2api-Usage: estimated`。只是估算，不是上游计量 |
+| `MUSE2API_ESTIMATE_USAGE` | `0` | 对话接口（chat / responses / messages）的 `usage` 默认全 0（muse.ai 网页不给 token 数）；设为 `1` 时按字符粗估（CJK 每字 1，其余每 4 字符 1），并加响应头 `X-Muse2api-Usage: estimated`。只是估算，不是上游计量 |
 
 两个开关默认均为 `0`：所有生图、图像编辑、图片任务及视频接口都禁止服务器本地路径和私网/本机 URL。Data URL、有效 Base64 和公网 URL 正常使用。只有确认调用方可信且确有需要时，才显式设为 `1` 恢复对应旧能力。
 策略拒绝、下载失败、MIME 或大小不合规都会在提交任务前返回 HTTP 400，不会创建一个随后才失败的后台任务。
@@ -478,6 +515,13 @@ Nginx 反代需把 `client_max_body_size` 调到 200M 左右，否则大素材�
 
 ```bash
 python tests/test_ref_image_safety.py
+```
+
+管理后台前端源码位于 `web/` 目录（零 Node 依赖），修改后台页面后请使用标准库脚本重新构建单文件 `admin.html` 并校验一致性：
+
+```bash
+python3 tools/build_admin.py
+python3 tools/build_admin.py --check
 ```
 
 ---
@@ -509,6 +553,9 @@ python tests/test_ref_image_safety.py
 - 🌟 **[@ALight777](https://github.com/ALight777)** (PR [#51](https://github.com/czg86389-hub/muse2api/pull/51), [#55](https://github.com/czg86389-hub/muse2api/pull/55), [#57](https://github.com/czg86389-hub/muse2api/pull/57), [#58](https://github.com/czg86389-hub/muse2api/pull/58)) —— 当前窗口 Cookie 存储区隔离、独立排队预算、真实版本报告与只读更新检查、视频缩略图
 - 🌟 **[@Aster110](https://github.com/Aster110)** (PR [#66](https://github.com/czg86389-hub/muse2api/pull/66), [#67](https://github.com/czg86389-hub/muse2api/pull/67)) —— 补充小内存 VPS 与前置双 Key 网关部署要点，新增可选的对话用量估算（`MUSE2API_ESTIMATE_USAGE`）及离线单测
 - 🌟 **[@hikenshi](https://github.com/hikenshi)** (Issue [#68](https://github.com/czg86389-hub/muse2api/issues/68)) —— 排查并定位 Docker 环境下 Chromium / `chrome_crashpad` 僵尸进程累积问题并提供根因修复方案
+- 🌟 **[@The-Roundtable-king](https://github.com/The-Roundtable-king)** (PR [#65](https://github.com/czg86389-hub/muse2api/pull/65)) —— 新增 Anthropic `/v1/messages` 纯文本对话兼容端点、`x-api-key` 鉴权与离线回归测试
+- 🌟 **[@mianfeikejiwl](https://github.com/mianfeikejiwl)** (PR [#72](https://github.com/czg86389-hub/muse2api/pull/72)) —— 新增 OpenAI Videos 兼容的 `GET`/`HEAD /v1/videos/{task_id}/content` 取片路由，解决网关代理回环 410 问题
+- 🌟 **[@camelys624](https://github.com/camelys624)** (PR [#74](https://github.com/czg86389-hub/muse2api/pull/74)) —— 重构管理后台信息架构与 UI/UX（侧边栏导航、系统设置页、任务与媒体库筛选分页、账号 Toggle 与折叠操作菜单），并引入零依赖 `web/` 模块化构建脚本
 
 欢迎大家提交 PR 与 Issue，共同把项目打磨得更强更好用！
 

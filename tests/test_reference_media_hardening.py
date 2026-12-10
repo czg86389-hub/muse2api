@@ -87,3 +87,37 @@ with tempfile.TemporaryDirectory() as home:
     shutil.rmtree(upload["dir"])
     assert set(Path(home).iterdir()) == before
     print("PASS: confirmation exceptions clean files, and uploads use the Chromium-accessible profile")
+
+    # Multi-file upload must wait for each file to mount before feeding the next (#71),
+    # and retry a dropped file once before failing.
+    events = []
+    mounted = [0]
+    calls_for_second = [0]
+    def seq_set_files(paths):
+        name = Path(paths[0]).name
+        events.append(("set", name, mounted[0]))
+        if name.startswith("reference_1"):
+            mounted[0] = 1
+        elif name.startswith("reference_2"):
+            calls_for_second[0] += 1
+            if calls_for_second[0] >= 2:
+                mounted[0] = 2
+    clock = [100.0]
+    def fake_monotonic():
+        return clock[0]
+    def fake_sleep(sec):
+        clock[0] += sec
+    engine._set_input_files = seq_set_files
+    engine.page = SimpleNamespace(js=lambda script: mounted[0])
+    with patch("engine.time.monotonic", fake_monotonic), patch("engine.time.sleep", fake_sleep):
+        upload2 = engine._attach_images([
+            data_url("image/png", b"img-one"),
+            data_url("image/png", b"img-two"),
+        ])
+    shutil.rmtree(upload2["dir"])
+    assert events[0] == ("set", "reference_1.png", 0), events
+    assert events[1] == ("set", "reference_2.png", 1), events
+    assert events[2] == ("set", "reference_2.png", 1), events
+    assert len(upload2["hashes"]) == 2
+    assert set(Path(home).iterdir()) == before
+    print("PASS: multi-file uploads confirm sequentially and retry a dropped attachment")

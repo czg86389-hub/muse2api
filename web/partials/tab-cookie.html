@@ -1,0 +1,240 @@
+  <!-- ==================== 获取 Cookie ==================== -->
+  <section class="tab" id="tab-cookie">
+    <div class="page-head">
+      <div class="page-head-ic" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a10 10 0 1 0 10 10 4 4 0 0 1-5-5 4 4 0 0 1-5-5"/><circle cx="8.5" cy="10.5" r="1"/><circle cx="15.5" cy="15.5" r="1"/><circle cx="10.5" cy="16.5" r="1"/></svg>
+      </div>
+      <div>
+        <h1>获取 Cookie</h1>
+        <p class="page-sub">安装浏览器扩展、手动复制或使用本机脚本导入 muse.ai 登录态。</p>
+      </div>
+    </div>
+
+    <div class="card cookie-shell">
+      <div class="subtabs-bar">
+        <div class="subtabs" role="tablist" aria-label="获取方式">
+          <button type="button" class="subtab active" role="tab" aria-selected="true" data-copt="ext" onclick="setCookieOpt('ext')">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19.439 7.85c-.049.322.059.648.289.878l1.568 1.568c.47.47.706 1.087.706 1.704s-.235 1.233-.706 1.704l-1.611 1.611a.98.98 0 0 1-.837.276c-.47-.07-.802-.48-.968-.925a2.501 2.501 0 1 0-3.214 3.214c.446.166.855.497.925.968a.979.979 0 0 1-.276.837l-1.61 1.61a2.404 2.404 0 0 1-1.705.707 2.402 2.402 0 0 1-1.704-.706l-1.568-1.568a1.026 1.026 0 0 0-.877-.29c-.493.074-.84.504-1.02.968a2.5 2.5 0 1 1-3.237-3.237c.464-.18.894-.527.967-1.02a1.026 1.026 0 0 0-.289-.877l-1.568-1.568A2.402 2.402 0 0 1 1.998 12c0-.617.236-1.234.706-1.704L4.23 8.77c.24-.24.581-.353.917-.303.515.077.877.528 1.073 1.01a2.5 2.5 0 1 0 3.259-3.259c-.482-.196-.933-.558-1.01-1.073-.05-.336.062-.676.303-.917l1.525-1.525A2.402 2.402 0 0 1 12 1.998c.617 0 1.234.236 1.704.706l1.568 1.568c.23.23.556.338.877.29.493-.074.84-.504 1.02-.968a2.5 2.5 0 1 1 3.237 3.237c-.464.18-.894.527-.967 1.02Z"/></svg>
+            <span>方式一：浏览器扩展</span>
+          </button>
+          <button type="button" class="subtab" role="tab" aria-selected="false" data-copt="manual" onclick="setCookieOpt('manual')">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+            <span>方式二：手动复制</span>
+          </button>
+          <button type="button" class="subtab" role="tab" aria-selected="false" data-copt="cli" onclick="setCookieOpt('cli')">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+            <span>方式三：粘贴导入 / 本机脚本</span>
+          </button>
+        </div>
+        <div class="subtabs-meta">
+          <span class="badge ok copt-meta active" data-copt-meta="ext">● 推荐 · 零命令行 · 全平台</span>
+          <span class="badge mute copt-meta" data-copt-meta="manual">零安装 · 兜底</span>
+          <span class="badge info copt-meta" data-copt-meta="cli">进阶</span>
+        </div>
+      </div>
+
+      <!-- 方式一：浏览器扩展 -->
+      <div class="copt-panel active" data-copt-panel="ext" role="tabpanel">
+        <div class="hint" data-i18n="ext-why-hint">
+          用一个浏览器小扩展，把你<b>自己电脑上已经登录好的 muse.ai 登录态</b>同步过来。
+          不用装 Python、不用开终端、不用敲命令。<br>
+          <b>为什么必须用扩展</b>：muse.ai 的登录会话 cookie 带
+          <code>httpOnly</code> 标记，网页脚本（F12 里敲 <code>document.cookie</code>、
+          小书签）读不到；只有浏览器扩展的 <code>cookies</code> 接口能拿到。
+        </div>
+
+        <div class="stepbox step-split">
+          <div class="stepno">1</div>
+          <div class="step-main">
+            <b>下载并解压扩展</b>
+            <div class="hint" style="margin:4px 0 10px" data-i18n="ext-unzip-hint">
+              解压到一个你不会删掉的目录，比如 <code>D:\muse2api-extension</code>。
+            </div>
+            <div class="step-btns">
+              <a class="btnlike" href="/admin/extension" download>⬇ 下载 muse2api-extension.zip</a>
+              <button class="ghost" onclick="loadExtFiles()">查看包含哪些文件</button>
+            </div>
+            <div class="hint" id="extFiles" style="margin:8px 0 0"></div>
+          </div>
+          <div class="step-visual" aria-hidden="true">
+            <div class="viz-unzip">
+              <div class="viz-folder zip">
+                <svg viewBox="0 0 24 24" fill="none">
+                  <path d="M10 4H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-8l-2-2z" fill="currentColor"/>
+                  <path d="M11 7h1.4v1.5H11zm1.4 1.5h1.4V10h-1.4zM11 10h1.4v1.5H11zm1.4 1.5h1.4V13h-1.4zM11 13h1.4v1.5H11z" fill="#080c15" opacity=".72"/>
+                  <rect x="10.7" y="14.7" width="3.2" height="3.6" rx="1" fill="#e2e8f0"/>
+                  <rect x="11.6" y="15.8" width="1.4" height="1.4" rx=".4" fill="#1d4ed8"/>
+                </svg>
+                <span>muse2api-extension.zip</span>
+              </div>
+              <span class="viz-arrow">→</span>
+              <div class="viz-folder">
+                <svg viewBox="0 0 24 24" fill="currentColor"><path d="M10 4H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-8l-2-2z"/></svg>
+                <span>muse2api-extension</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="stepbox step-split">
+          <div class="stepno">2</div>
+          <div class="step-main">
+            <b>在浏览器里加载扩展</b>
+            <div class="hint" style="margin:4px 0 9px">
+              以 Chrome 为例（Edge / Brave / 360 极速 等 Chromium 内核浏览器步骤类似）：
+            </div>
+            <ol class="olsteps" data-i18n="ext-load-steps">
+              <li>地址栏输入 <code>chrome://extensions</code> 回车</li>
+              <li>打开右上角 <b>开发者模式</b> 开关</li>
+              <li>点左上角 <b>加载已解压的扩展程序</b></li>
+              <li>选中第 1 步解压出来的<b>文件夹</b>（不是里面的单个文件）</li>
+            </ol>
+          </div>
+          <div class="step-visual" aria-hidden="true">
+            <div class="viz-browser">
+              <div class="viz-bar">
+                <span class="viz-dots"><i></i><i></i><i></i></span>
+                <span class="viz-url">chrome://extensions</span>
+              </div>
+              <div class="viz-ext-row">
+                <span class="viz-ext-title">Extensions</span>
+                <span class="viz-devmode">Developer mode <i class="viz-sw"></i></span>
+              </div>
+              <div class="viz-ext-btns">
+                <span class="viz-pill hi">Load unpacked</span>
+                <span class="viz-pill">Pack</span>
+                <span class="viz-pill">Update</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="stepbox step-split">
+          <div class="stepno">3</div>
+          <div class="step-main">
+            <b>登录 muse.ai，然后点扩展图标导入</b>
+            <div class="hint" style="margin:4px 0 10px" data-i18n="ext-login-hint">
+              先在你自己的浏览器里打开 <code>https://muse.ai/</code> 并登录
+              （登录到能看到聊天界面为止），再点浏览器工具栏上的扩展图标，
+              把下面两项填进去，点「读取并导入」。
+            </div>
+            <div class="row">
+              <div style="flex:3">
+                <label>BASE URL（填进扩展）</label>
+                <div class="copyline">
+                  <input type="text" id="exBase" readonly>
+                  <button class="ghost mini" onclick="copyEl('exBase')">复制</button>
+                </div>
+              </div>
+              <div style="flex:3">
+                <label>API Key（填进扩展）</label>
+                <div class="copyline">
+                  <input type="text" id="exKey" readonly>
+                  <button class="ghost mini" onclick="copyExKey()">复制</button>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="step-visual" aria-hidden="true">
+            <div class="viz-popup-wrap">
+              <div class="viz-toolbar">
+                <span class="viz-url-mini">muse.ai</span>
+                <span class="viz-ext-ic">🧩</span>
+              </div>
+              <div class="viz-popup">
+                <div class="viz-popup-hd"><span class="viz-ok-dot"></span>muse2api</div>
+                <div class="viz-popup-btn">Read &amp; Import</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 方式二：手动复制 -->
+      <div class="copt-panel" data-copt-panel="manual" role="tabpanel">
+        <div class="hint" data-i18n="manual-copy-hint">
+          不想装扩展的话，可以手动把 cookie 串抠出来。关键是用
+          <b>「网络」面板的请求标头</b>，而不是 Console —— 请求头里的
+          <code>cookie:</code> 一行<b>包含 httpOnly 的那几条</b>，Console 读不到。
+        </div>
+        <ol class="olsteps" style="margin-top:10px" data-i18n="manual-copy-steps">
+          <li>在你自己的浏览器里打开并登录 <code>https://muse.ai/</code>，停在聊天界面</li>
+          <li>按 <kbd>F12</kbd> 打开开发者工具，切到 <b>网络 / Network</b> 面板</li>
+          <li>按 <kbd>F5</kbd> 刷新页面，让请求列表出现内容</li>
+          <li>点列表里<b>任意一条 muse.ai 的请求</b>（第一个就行）</li>
+          <li>右侧找到 <b>标头 / Headers</b> → 往下滚到 <b>请求标头 / Request Headers</b></li>
+          <li>找到以 <code>cookie:</code> 开头的那一行，<b>把冒号后面的整串复制</b>
+              （从 <code>hatch_sess=</code> 开始，一直到行尾）</li>
+          <li>粘到下面「方式三」的输入框里，点导入</li>
+        </ol>
+        <div class="callout-warn" style="margin-top:14px" data-i18n="manual-copy-warn">
+          注意：是<b>请求标头</b>里的 <code>cookie:</code>，不是「响应标头」。
+          响应标头里的 <code>set-cookie</code> 只有部分 cookie，会缺东西。
+        </div>
+        <div style="margin-top:14px">
+          <button type="button" class="secondary" onclick="setCookieOpt('cli')">去「方式三」粘贴导入 →</button>
+        </div>
+      </div>
+
+      <!-- 方式三：粘贴导入 / 本机脚本 -->
+      <div class="copt-panel" data-copt-panel="cli" role="tabpanel">
+        <div class="hint">已经拿到 cookie 串的话，直接粘在这里导入（方式二手动复制的串也粘这里）。</div>
+        <div class="add-acc-grid" style="margin-top:10px">
+          <div class="add-acc-cookie">
+            <label>Cookie 字符串</label>
+            <textarea id="mCookie" rows="3" placeholder="hatch_sess=...; hatch_vml=..."></textarea>
+          </div>
+          <div class="add-acc-side">
+            <div>
+              <label>账号标签</label>
+              <input type="text" id="mLabel" placeholder="例如 acc-01">
+            </div>
+            <div class="add-acc-actions">
+              <button class="primary-lg" onclick="addAccount(true)">导入账号</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="hint" style="margin-top:20px;padding-top:16px;border-top:1px solid var(--line)" data-i18n="cli-script-hint">
+          如果你习惯命令行、或者想用独立浏览器登录（不碰日常浏览器），也可以用这个脚本。
+          它只用 Python 标准库，<b>不需要 pip 安装任何东西</b>。
+        </div>
+        <div class="row" style="margin-top:10px">
+          <div style="flex:2">
+            <label>① 下载脚本</label>
+            <div class="copyline">
+              <a class="btnlike ghostlike" href="/admin/cookie-helper?download=1" download>⬇ get_muse_cookie.py</a>
+              <a class="btnlike ghostlike" href="/admin/cookie-helper" target="_blank">查看源码</a>
+            </div>
+          </div>
+          <div style="flex:4;min-width:0">
+            <label>② 运行（地址和密钥已帮你填好）</label>
+            <pre class="code" id="cmdBox"><span class="cp" onclick="copyCmd()">复制</span><span id="cmdText">正在生成命令…</span></pre>
+          </div>
+        </div>
+        <div class="hint" style="margin-top:8px;margin-bottom:0">
+          ③ 在弹出的浏览器窗口里登录 muse.ai → 脚本自动抓取并上传 → 自动关窗。
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>
+        <svg class="h-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+        Cookie 有效期说明 <span class="tag">实测</span>
+      </h3>
+      <div class="hint" style="margin:0 0 12px">
+        实测 muse.ai 各条 cookie 的有效期（不同账号可能略有差异）：
+      </div>
+      <div class="tblwrap"><table>
+        <thead><tr><th>cookie</th><th>httpOnly</th><th>实测有效期</th><th>作用</th></tr></thead>
+        <tbody>
+          <tr><td class="mono">hatch_sess</td><td>是</td><td><b style="color:var(--ok)">约 30 天</b></td><td>主会话，决定能不能登录</td></tr>
+          <tr><td class="mono">hatch_gw</td><td>是</td><td><b style="color:var(--ok)">约 1 年</b></td><td>可选的网关路由缓存（不是登录必要项）</td></tr>
+          <tr><td class="mono">hatch_vml</td><td>是</td><td><b style="color:var(--bad)">约 2 天</b></td><td data-i18n="vml-role">可选工作区令牌，<b>不是导入必要项</b></td></tr>
+          <tr><td class="mono">hatch_native_auth_device</td><td>是</td><td><b style="color:var(--ok)">约 30 天</b></td><td>可选设备标识（匿名访客也有，不是登录凭证）</td></tr>
+        </tbody>
+      </table></div>
+      <div class="hint" style="margin:12px 0 0;line-height:1.85" data-i18n="lifetime-hint">登录会话是否有效以上游认证为准。hatch_vml 是可选工作区令牌，可能缺失或重新签发，不能仅凭缺少它或其到期时间判断账号失效。导入后请点击“测试”；收到 HTTP 401 时再重新登录并导入。</div>
+    </div>
+  </section>

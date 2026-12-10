@@ -1,0 +1,64 @@
+  <!-- ==================== 系统设置 ==================== -->
+  <section class="tab" id="tab-settings">
+    <div class="page-head">
+      <div class="page-head-ic" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+      </div>
+      <div>
+        <h1>系统设置</h1>
+        <p class="page-sub">管理 API 接入地址、访问密钥与任务排队超时配置。</p>
+      </div>
+    </div>
+
+    <div class="settings-grid">
+      <div class="card card-accent">
+        <h3>
+          <svg class="h-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+          接入信息 <span class="tag">下游项目填这两个值</span>
+        </h3>
+        <div class="hint">把下面两项填进你的项目就能调用。BASE URL 就是接口地址前缀。</div>
+        <div class="field-stack">
+          <div>
+            <label>BASE URL（接口地址）</label>
+            <div class="copyline">
+              <input type="text" id="inBase" readonly>
+              <button class="ghost mini" onclick="copyEl('inBase')">复制</button>
+            </div>
+          </div>
+          <div>
+            <label>API Key（访问密钥）</label>
+            <div class="copyline">
+              <input type="text" id="inKey" readonly>
+              <button class="ghost mini" onclick="toggleKey()" id="keyEye">显示</button>
+              <button class="ghost mini" onclick="copyKey()">复制</button>
+              <button class="danger mini" onclick="rotateKey()">重新生成</button>
+            </div>
+          </div>
+        </div>
+        <div class="hint" style="margin:14px 0 0" data-i18n="model-names-hint">
+          模型名：<code>muse-spark</code>（对话/代码）、<code>muse-image</code>（生图）、<code>muse-video</code>（生视频）。
+          完整调用示例见「接入文档」页签。
+        </div>
+      </div>
+
+      <div class="card" id="generationQueuePanel">
+        <h3>
+          <svg class="h-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 15"/></svg>
+          排队与生成时限
+        </h3>
+        <div class="hint">排队不占用生成时限。任务获得并发槽位和账号后开始计算生成时间；重试时等待账号也不计入。</div>
+        <form id="generationQueueForm" onsubmit="event.preventDefault();saveGenerationQueue()">
+          <div class="field-stack">
+            <div>
+              <label for="generationQueueTimeout">独立排队时限（秒，0 为不限）</label>
+              <input id="generationQueueTimeout" type="number" min="0" max="86400" required value="3600">
+            </div>
+            <div class="hint" id="generationQueueSummary" style="margin:0"></div>
+            <div>
+              <button id="generationQueueSave" type="submit">保存排队设置</button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </div>
+  </section>

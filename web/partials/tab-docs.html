@@ -1,0 +1,152 @@
+  <!-- ==================== 接入文档 ==================== -->
+  <section class="tab" id="tab-docs">
+    <div class="card doc">
+      <h3>接入说明</h3>
+      <div class="hint" data-i18n="docs-intro">
+        接口与 OpenAI 风格对齐，下游项目只需改 <code>base_url</code> 和 <code>api_key</code>。
+        <br>BASE URL：<code id="dBase">—</code>
+      </div>
+
+      <h4>1. 可用模型</h4>
+      <div class="tblwrap"><table>
+        <thead><tr><th>模型 ID</th><th>用途</th><th>接口</th></tr></thead>
+        <tbody>
+          <tr><td class="mono">muse-spark</td><td>文本 / 代码对话（支持流式）</td><td class="mono">POST /v1/chat/completions<br>POST /v1/responses</td></tr>
+          <tr><td class="mono">muse-image</td><td>文生图 / 图像编辑</td><td class="mono">POST /v1/images/generations</td></tr>
+          <tr><td class="mono">muse-video</td><td>文生视频 / 图生视频</td><td class="mono">POST /v1/videos → GET /v1/videos/{id}</td></tr>
+        </tbody>
+      </table></div>
+      <div class="hint" style="margin-top:6px" data-i18n="models-hint">
+        这三个就是 Muse 系列的真实能力：<b>Muse Spark</b>（语言 / 代码）、<b>Muse Image</b>（生图）、
+        <b>Muse Video</b>（生视频）。muse.ai 网页是自动路由的 agent、界面没有模型选择器，
+        所以 <code>model</code> 字段只用于兼容下游 —— 传 <code>gpt-4o</code>、
+        <code>claude-sonnet-4</code>、<code>dall-e-3</code> 等常见名字会自动映射到对应能力。
+      </div>
+
+      <h4>2. 对话 / 写代码</h4>
+      <pre class="code"><span class="cp" onclick="cp(this)">复制</span><span class="c"># 非流式</span>
+curl -X POST <span class="s">"BASE/v1/chat/completions"</span> \
+  -H <span class="s">"Authorization: Bearer $MUSE2API_KEY"</span> \
+  -H <span class="s">"Content-Type: application/json"</span> \
+  -d <span class="s">'{"model":"muse-spark","messages":[{"role":"user","content":"写一个 Python 快排"}]}'</span>
+
+<span class="c"># 流式：加 "stream":true，返回标准 SSE（data: {...} / data: [DONE]）</span></pre>
+
+      <h4>3. 生图（curl）</h4>
+      <pre class="code"><span class="cp" onclick="cp(this)">复制</span>curl -X POST <span class="s">"BASE/v1/images/generations"</span> \
+  -H <span class="s">"Authorization: Bearer $MUSE2API_KEY"</span> \
+  -H <span class="s">"Content-Type: application/json"</span> \
+  -d <span class="s">'{"prompt":"一只戴宇航头盔的柴犬","size":"1:1","response_format":"url"}'</span>
+
+<span class="c"># 返回</span>
+{<span class="k">"created"</span>:1790148495,<span class="k">"data"</span>:[{
+  <span class="k">"revised_prompt"</span>:<span class="s">"一只戴宇航头盔的柴犬"</span>,
+  <span class="k">"url"</span>:<span class="s">"http://your-server:18610/v1/media/xxxx.webp"</span>,
+  <span class="k">"kind"</span>:<span class="s">"image"</span>,<span class="k">"bytes"</span>:23860}]}
+
+<span class="c"># url 是完整绝对地址，可直接给下游渲染 / 下载；/v1/media/* 无需鉴权。</span>
+<span class="c"># 想要 base64 就传 "response_format":"b64_json"。</span></pre>
+
+      <h4>4. 生视频（curl，异步）</h4>
+      <pre class="code"><span class="cp" onclick="cp(this)">复制</span><span class="c"># ① 创建任务</span>
+curl -X POST <span class="s">"BASE/v1/videos"</span> \
+  -H <span class="s">"Authorization: Bearer $MUSE2API_KEY"</span> \
+  -H <span class="s">"Content-Type: application/json"</span> \
+  -d <span class="s">'{"prompt":"一只小猫在草地上走动","duration":5,"size":"16:9"}'</span>
+<span class="c"># → {"id":"task_xxx","status":"queued"}</span>
+
+<span class="c"># ② 轮询结果</span>
+curl <span class="s">"BASE/v1/videos/task_xxx"</span> -H <span class="s">"Authorization: Bearer $MUSE2API_KEY"</span>
+<span class="c"># → {"status":"succeeded","result":{"url":"/v1/media/xxx.mp4"}}</span></pre>
+
+      <h4>5. Python（openai SDK 兼容）</h4>
+      <pre class="code"><span class="cp" onclick="cp(this)">复制</span><span class="k">from</span> openai <span class="k">import</span> OpenAI
+<span class="k">import</span> time
+
+client = OpenAI(base_url=<span class="s">"BASE/v1"</span>, api_key=<span class="s">"m2a_..."</span>)
+
+<span class="c"># 生图</span>
+r = client.images.generate(model=<span class="s">"muse-image"</span>, prompt=<span class="s">"一只戴宇航头盔的柴犬"</span>)
+<span class="k">print</span>(r.data[<span class="s">0</span>].url)
+
+<span class="c"># 生视频（走原生接口，因为是异步任务）</span>
+<span class="k">import</span> requests
+t = requests.post(<span class="s">"BASE/v1/videos"</span>, json={<span class="s">"prompt"</span>:<span class="s">"小猫走动"</span>,<span class="s">"duration"</span>:<span class="s">5</span>},
+                  headers={<span class="s">"Authorization"</span>:<span class="s">"Bearer m2a_..."</span>}).json()
+<span class="k">while</span> <span class="k">True</span>:
+    s = requests.get(<span class="s">f"BASE/v1/videos/{t['id']}"</span>,
+                     headers={<span class="s">"Authorization"</span>:<span class="s">"Bearer m2a_..."</span>}).json()
+    <span class="k">if</span> s[<span class="s">"status"</span>] <span class="k">in</span> (<span class="s">"succeeded"</span>,<span class="s">"failed"</span>): <span class="k">break</span>
+    time.sleep(<span class="s">5</span>)
+<span class="k">print</span>(s)</pre>
+
+      <h4>6. 管理接口</h4>
+      <div class="tblwrap"><table>
+        <thead><tr><th>方法</th><th>路径</th><th>说明</th></tr></thead>
+        <tbody>
+          <tr><td class="mono">GET</td><td class="mono">/admin/status</td><td>服务总览 + 账号池 + 最近任务</td></tr>
+          <tr><td class="mono">GET</td><td class="mono">/admin/accounts</td><td>账号列表</td></tr>
+          <tr><td class="mono">POST</td><td class="mono">/admin/accounts</td><td>添加账号（单条 / batch 批量文本）</td></tr>
+          <tr><td class="mono">PATCH</td><td class="mono">/admin/accounts/{id}</td><td>改标签 / 启用禁用</td></tr>
+          <tr><td class="mono">DELETE</td><td class="mono">/admin/accounts/{id}</td><td>删除账号</td></tr>
+          <tr><td class="mono">POST</td><td class="mono">/admin/accounts/{id}/test</td><td>真实校验会话有效性（顺带刷新额度）</td></tr>
+          <tr><td class="mono">POST</td><td class="mono">/admin/accounts/{id}/quota</td><td>实时读取该账号剩余额度</td></tr>
+          <tr><td class="mono">POST</td><td class="mono">/admin/accounts/{id}/cookies</td><td>更新该账号 cookie</td></tr>
+          <tr><td class="mono">GET</td><td class="mono">/admin/tasks</td><td>任务记录</td></tr>
+          <tr><td class="mono">GET</td><td class="mono">/admin/media</td><td>媒体库列表</td></tr>
+          <tr><td class="mono">POST</td><td class="mono">/admin/media/delete</td><td>批量删除媒体文件</td></tr>
+        </tbody>
+      </table></div>
+
+      <h4>7. 鉴权</h4>
+      <div class="hint" style="margin:0" data-i18n="auth-hint">
+        除 <code>/healthz</code>、<code>/readyz</code>、<code>/v1/media/*</code> 外，其余接口均需
+        <code>Authorization: Bearer &lt;API Key&gt;</code>。API Key 在服务器
+        <code>/opt/muse2api/.env</code> 的 <code>MUSE2API_KEY</code> 中配置。
+      </div>
+
+      <h4>8. 接入各类客户端 / 智能体</h4>
+      <div class="hint">
+        凡是支持「自定义 OpenAI 兼容端点」的客户端，都只填三个值就能用：
+      </div>
+      <div class="tblwrap" style="margin-top:8px"><table>
+        <thead><tr><th>配置项</th><th>填什么</th></tr></thead>
+        <tbody>
+          <tr><td>Base URL / API 地址</td><td class="mono">http://&lt;你的服务器IP或域名&gt;:18610/v1</td></tr>
+          <tr><td>API Key</td><td class="mono">m2a_...（本页顶部「接入信息」里那个）</td></tr>
+          <tr><td>模型名</td><td class="mono">muse-spark</td></tr>
+        </tbody>
+      </table></div>
+
+      <div class="hint" style="margin-top:14px" data-i18n="model-alias-hint">
+        <b>模型名随便填也能用</b>：常见名字（<code>gpt-4o</code>、<code>gpt-5</code>、
+        <code>claude-sonnet-4</code>、<code>deepseek-chat</code>、<code>gemini-2.5-pro</code> 等）
+        会自动映射到对应能力；完全没见过的名字会原样透传，muse.ai 那边本来就是自动路由，
+        不影响结果。
+      </div>
+
+      <h4 style="margin-top:18px">按客户端类型看能不能用</h4>
+      <div class="tblwrap"><table>
+        <thead><tr><th>客户端类型</th><th>依赖能力</th><th>状态</th></tr></thead>
+        <tbody>
+          <tr><td>对话 / 聊天类（桌面端、Web UI、浏览器插件）</td><td class="mono">POST /v1/chat/completions</td><td><span class="badge ok">✅ 可用</span></td></tr>
+          <tr><td>流式输出（打字机效果）</td><td class="mono">stream:true（标准 SSE）</td><td><span class="badge ok">✅ 可用</span></td></tr>
+          <tr><td>代码补全 / 内联补全插件</td><td class="mono">POST /v1/chat/completions</td><td><span class="badge ok">✅ 可用</span></td></tr>
+          <tr><td>翻译 / 总结 / 解释类工具</td><td class="mono">POST /v1/chat/completions</td><td><span class="badge ok">✅ 可用</span></td></tr>
+          <tr><td>画图类客户端</td><td class="mono">POST /v1/images/generations</td><td><span class="badge ok">✅ 可用</span></td></tr>
+          <tr><td>视频生成客户端</td><td class="mono">POST /v1/videos（异步轮询）</td><td><span class="badge ok">✅ 可用</span></td></tr>
+          <tr><td>需要「工具调用」的自主 Agent 模式</td><td class="mono">tool_calls / function calling</td><td><span class="badge warn">⚠️ 不可用</span></td></tr>
+        </tbody>
+      </table></div>
+
+      <div class="hint" style="margin-top:8px" data-i18n="tool-calls-hint">
+        <b>关于「工具调用」这条限制（重要，已实测）：</b><br>
+        muse.ai 的网页助手对「输出伪工具调用 JSON」有明确的对齐拒绝策略 —— 实测原话是
+        「我不会按这种 JSON 格式输出'伪工具调用'——我没有 get_weather 这个工具」。
+        用三种不同措辞、不同位置的提示词协议去适配，全部失败。<br>
+        所以：依赖 <code>tool_calls</code> 的<b>自主 Agent 模式</b>（自动读写文件、执行命令那一类）接不了；
+        但所有<b>问答式</b>用法 —— 对话、写代码、解释、翻译、总结、生图、生视频 —— <b>全部完全可用</b>。<br>
+        客户端若强行带上 <code>tools</code> 字段，接口不会报错，会忽略工具声明、按普通对话正常回答。
+      </div>
+    </div>
+  </section>
