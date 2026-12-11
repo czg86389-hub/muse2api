@@ -1299,14 +1299,13 @@ class MuseEngine:
                 src = a.get("src") or ""
                 v_src = a.get("vSrc") or ""
                 if expect == "video":
-                    # tid 含 "video" 不足以命中：muse 会先把 data-testid 标成
-                    # ...-presentation-video，此时 <video> 可能尚未挂上，_ATT_JS 的
-                    # primary = v || img 会退回封面 img，src/w/h 全是静帧。
-                    # 只认真正的视频源（vSrc / hasVideo / 视频扩展名）。
+                    # muse.ai 2026-12 起聊天里的视频气泡也可能先渲染封面 <img>（data-testid 含
+                    # hatch-chat-attachment-presentation-video，内层 [role=button] 点开后才挂载 <video>）。
                     is_match = (
                         has_video
                         or bool(v_src)
                         or src.endswith((".mp4", ".webm", ".mov"))
+                        or (tid == "hatch-chat-attachment-presentation-video" and bool(a.get("hasImg")) and bool(src))
                     )
                 else:
                     is_match = ("image" in tid) or (not has_video and not src.endswith((".mp4", ".webm", ".mov")))
@@ -1315,15 +1314,21 @@ class MuseEngine:
 
             att = matching_atts[-1] if matching_atts else None
             if att:
+                tid = (att.get("tid") or "").lower()
                 src = att.get("src") or ""
                 v_src = att.get("vSrc") or ""
                 w = att.get("w", 0) or 0
                 h = att.get("h", 0) or 0
                 # 视频任务禁止用封面 src 冒充成品；无 vSrc 时仅接受显式视频后缀的 src
                 if expect == "video":
-                    check_src = v_src if v_src else (
-                        src if src.endswith((".mp4", ".webm", ".mov")) else ""
-                    )
+                    if v_src:
+                        check_src = v_src
+                    elif src.endswith((".mp4", ".webm", ".mov")):
+                        check_src = src
+                    elif tid == "hatch-chat-attachment-presentation-video" and att.get("hasImg"):
+                        check_src = src
+                    else:
+                        check_src = ""
                 else:
                     check_src = src
                 if check_src and check_src not in baseline_sources:
@@ -1768,6 +1773,48 @@ class MuseEngine:
             log.warning("查看器里没有出现比 %sx%s 更大的图片，先返回缩略图", w, h)
         return best
 
+    def _full_video_src(self, att: dict, timeout: float = 30.0) -> dict | None:
+        """Click video poster card to mount the real <video> in viewer and return {src, w, h}."""
+        src = att.get("src") or ""
+        if not src:
+            return None
+        try:
+            before_raw = self.page.js(
+                "JSON.stringify([...document.querySelectorAll('video')]"
+                ".map(function(v){return v.currentSrc||v.src||'';}).filter(Boolean))"
+            )
+            before_vids = set(json.loads(before_raw) if before_raw else [])
+        except Exception:  # noqa: BLE001
+            before_vids = set()
+        try:
+            opened = self.page.js(self._OPEN_VIEWER_JS % json.dumps(src))
+        except Exception as exc:  # noqa: BLE001
+            opened = "error: %s" % type(exc).__name__
+        if opened != "clicked":
+            log.warning("视频卡片没能打开查看器（%s）", opened)
+            return None
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            time.sleep(0.5)
+            try:
+                raw = self.page.js(
+                    "JSON.stringify([...document.querySelectorAll('video')].map(function(v){"
+                    "return {src:v.currentSrc||v.src||'',w:v.videoWidth||0,h:v.videoHeight||0,"
+                    "rs:v.readyState||0,avatar:!!v.closest('[data-testid=\"hatch-status-panel-sliding-surface\"]')};"
+                    "}))"
+                )
+                vids = json.loads(raw) if raw else []
+            except Exception:  # noqa: BLE001
+                vids = []
+            for v in vids:
+                vs = v.get("src") or ""
+                if not vs or v.get("avatar") or vs in before_vids:
+                    continue
+                if v.get("w", 0) > 0 or v.get("rs", 0) >= 1:
+                    return {"src": vs, "w": v.get("w", 0), "h": v.get("h", 0)}
+        log.warning("打开视频查看器后未检测到新的 <video> 流")
+        return None
+
     def _close_viewer(self):
         try:
             self.page.js(self._CLOSE_VIEWER_JS)
@@ -2098,18 +2145,22 @@ class MuseEngine:
             data = mime = url = None
             selected_src = (att.get("vSrc") if expect == "video" else None) or att.get("src") or ""
             out_w, out_h = att.get("w"), att.get("h")
-            full = self._full_image_src(att) if expect == "image" else None
+            full = None
+            if expect == "image":
+                full = self._full_image_src(att)
+            elif expect == "video" and not att.get("hasVideo"):
+                full = self._full_video_src(att)
             if full:
                 try:
                     data, mime, url = self.extract_bytes(full["src"], expect=expect)
                     out_w, out_h = full["w"], full["h"]
-                    log.info("取到原图 %sx%s（聊天里的缩略图 %sx%s）", full["w"], full["h"], att.get("w"), att.get("h"))
+                    log.info("取到查看器原媒体 %sx%s（气泡预览 %sx%s）", full["w"], full["h"], att.get("w"), att.get("h"))
                 except Exception:  # noqa: BLE001
                     data = mime = url = None
-                    log.warning("原图读取失败，改用缩略图")
+                    log.warning("查看器原媒体读取失败，尝试回退气泡源")
                 self._close_viewer()
             try:
-                if not data:
+                if not data and (expect != "video" or att.get("hasVideo") or selected_src.endswith((".mp4", ".webm", ".mov"))):
                     data, mime, url = self.extract_bytes(selected_src, expect=expect)
             except Exception:  # noqa: BLE001
                 self._debug_dump("extract-fail")
