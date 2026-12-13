@@ -17,7 +17,7 @@ def load_waiter(path):
     tree = ast.parse(Path(path).read_text(encoding="utf-8"))
     engine = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "MuseEngine")
     names = {"_wait_attachment", "_clean_model_text", "_media_refusal_text", "_media_status_pending",
-             "_media_service_busy"}
+             "_media_service_busy", "_click_builtin_option", "_open_video_viewer"}
     methods = [n for n in engine.body if (isinstance(n, ast.FunctionDef) and n.name in names) or (
         isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id.startswith("_SERVICE_BUSY")
                                           for t in n.targets))]
@@ -30,12 +30,15 @@ def load_waiter(path):
                      keywords=[], body=[ast.Pass()], decorator_list=[]),
         ast.ClassDef(name="Waiter", bases=[], keywords=[], body=methods, decorator_list=[]),
     ], type_ignores=[])
-    scope = {"re": re, "json": json}
+    scope = {"re": re, "json": json,
+             "log": SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None,
+                                    debug=lambda *a, **k: None)}
     exec(compile(ast.fix_missing_locations(module), str(path), "exec"), scope)
     return scope
 
 
-def scenario(source, text, ready_at=25, timeout=90, later_text=None, stop_until=0, cover=False):
+def scenario(source, text, ready_at=25, timeout=90, later_text=None, stop_until=0, cover=False,
+             viewer=None, option_click="", wrapper=False):
     scope = load_waiter(source)
     clock = SimpleNamespace(now=0.0)
     def sleep(seconds):
@@ -54,15 +57,26 @@ def scenario(source, text, ready_at=25, timeout=90, later_text=None, stop_until=
                      "vSrc": "blob:result", "hasVideo": True, "w": 720, "h": 1280}]
         if cover:
             return [{"tid": "hatch-chat-attachment-presentation-video", "src": "blob:cover",
-                     "vSrc": "", "hasVideo": False, "w": 720, "h": 1280}]
+                     "vSrc": "", "hasVideo": False, "w": 720, "h": 1280,
+                     "videoWrapper": wrapper}]
         return []
     waiter.attachments = attachments
+    # 2026-12-13 起聊天里视频只画封面：查看器给出真源才算命中；助手只回文字并给出
+    # 通道选项时由 _click_builtin_option 兜底（这里用桩记录调用次数）。
+    option_calls = []
+    waiter._open_video_viewer = lambda poster: viewer
+    def click_option():
+        option_calls.append(clock.now)
+        return option_click
+    waiter._click_builtin_option = click_option
     try:
         result = waiter._wait_attachment("", timeout, "video")
         outcome = "video" if result and result.get("vSrc") else "timeout"
-        return {"outcome": outcome, "elapsed": round(clock.now, 1)}
+        return {"outcome": outcome, "elapsed": round(clock.now, 1),
+                "vSrc": (result or {}).get("vSrc"), "option_calls": len(option_calls)}
     except scope["MuseGenerationError"] as exc:
-        return {"outcome": type(exc).__name__, "elapsed": round(clock.now, 1), "error": str(exc)}
+        return {"outcome": type(exc).__name__, "elapsed": round(clock.now, 1), "error": str(exc),
+                "option_calls": len(option_calls)}
 
 
 def cases(source):
@@ -77,6 +91,18 @@ def cases(source):
             result[f"{label}_{delay}"] = scenario(source, text, ready_at=delay)
     result["claim_no_attachment"] = scenario(source, cn, ready_at=None, timeout=45)
     result["claim_only_cover"] = scenario(source, cn, ready_at=None, timeout=45, cover=True)
+    # 新版封面附件（data-hatch-video-wrapper）：查看器取到真源才交付，取不到继续等到超时
+    result["cover_viewer_resolved"] = scenario(source, cn, ready_at=None, timeout=45, cover=True,
+                                               wrapper=True,
+                                               viewer={"src": "blob:viewer", "w": 1280, "h": 720})
+    result["cover_viewer_unavailable"] = scenario(source, cn, ready_at=None, timeout=45, cover=True,
+                                                  wrapper=True, viewer=None)
+    # 助手只回文字并给出「改用内置通道」选项：应自动点一次，而不是干等
+    option_text = ("你选一种处理方式即可：等 Muse 通道可用再生成这条小猫视频 "
+                   "仅这条小猫视频允许改用内置通道生成")
+    result["builtin_option_clicked"] = scenario(source, option_text, ready_at=None, timeout=45,
+                                                option_click="仅这条小猫视频允许改用内置通道生成")
+    result["builtin_option_absent"] = scenario(source, option_text, ready_at=None, timeout=45)
     result["stop_lifecycle"] = scenario(source, cn, ready_at=30, stop_until=20)
     refusal = "视频没生成成功：你这个账号所在的国家/地区目前不支持视频生成。"
     result["explicit_refusal"] = scenario(source, refusal)
@@ -105,8 +131,16 @@ def main():
         if name.startswith(("cn_claim_", "cn_ready_", "cn_short_", "en_claim_", "en_ready_", "verified_report_")):
             assert item["outcome"] == "video", (name, item)
             assert item["elapsed"] >= int(name.rsplit("_", 1)[1]), (name, item)
-        elif name in ("claim_no_attachment", "claim_only_cover"):
+        elif name in ("claim_no_attachment", "claim_only_cover", "cover_viewer_unavailable"):
             assert item["outcome"] == "timeout" and 45 <= item["elapsed"] < 46, (name, item)
+        elif name == "cover_viewer_resolved":
+            assert item["outcome"] == "video" and item["vSrc"] == "blob:viewer", (name, item)
+        elif name == "builtin_option_clicked":
+            # 桩里助手永远不回应，所以会点到上限 3 次；真实页面点一次助手就会接着生成
+            assert item["option_calls"] == 3, (name, item)
+        elif name == "builtin_option_absent":
+            # 没有可点的选项时只做有限次探测（每 3 秒一次），不能每轮都查
+            assert 1 <= item["option_calls"] <= 4, (name, item)
         elif name == "stop_lifecycle":
             assert item["outcome"] == "video" and item["elapsed"] >= 30, (name, item)
         else:
