@@ -777,8 +777,16 @@ class MuseEngine:
             needs_nav = self.page.js("""(function(forChat){
                 var d = document.querySelector('[role="dialog"]');
                 if (d) {
-                    var b = d.querySelector('button[aria-label*="close" i], button');
-                    if (b) b.click();
+                    // 优先点明确的关闭按钮；视频查看器里第一个按钮可能是「下载」，不能盲点
+                    var c = d.querySelector('button[aria-label*="close" i], button[aria-label*="关闭"], [data-testid*="close" i]');
+                    if (c) c.click();
+                    else if (d.querySelector('video')) {
+                        var t = document.activeElement || document.body;
+                        t.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', code:'Escape', keyCode:27, which:27, bubbles:true, cancelable:true}));
+                    } else {
+                        var b = d.querySelector('button');
+                        if (b) b.click();
+                    }
                 }
                 var scope = document.querySelector('main,[class*="chat-scroll"],[class*="hatch-chat-scroll"]') || document.body;
                 var bubbleCount = scope ? scope.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]').length : 0;
@@ -1069,6 +1077,7 @@ class MuseEngine:
         "  var isVid = (tid || '').includes('video') || !!v;"
         "  var primary = isVid ? (v || img) : (img || v);"
         "  var src = primary ? (primary.currentSrc || primary.src || '') : '';"
+        "  var wrap = el.querySelector('[data-hatch-video-wrapper]');"
         "  if(src && !seen.has(src)){"
         "    seen.add(src);"
         "    list.push({"
@@ -1079,7 +1088,10 @@ class MuseEngine:
         "      vSrc: v ? (v.currentSrc || v.src || '') : '',"
         "      iSrc: img ? (img.currentSrc || img.src || '') : '',"
         "      w: primary ? (primary.videoWidth || primary.naturalWidth || 0) : 0,"
-        "      h: primary ? (primary.videoHeight || primary.naturalHeight || 0) : 0"
+        "      h: primary ? (primary.videoHeight || primary.naturalHeight || 0) : 0,"
+        "      videoWrapper: !!wrap,"
+        "      videoReady: wrap ? (wrap.getAttribute('data-hatch-video-ready') || '') : '',"
+        "      label: (wrap || el).getAttribute('aria-label') || ''"
         "    });"
         "  }"
         "}"
@@ -1285,6 +1297,10 @@ class MuseEngine:
         last_activity = t_start
         progress_sent = 0
         resent = False
+        viewer_retry_at = 0.0
+        option_clicks = 0
+        option_txt, option_stable = "", 0
+        option_retry_at = 0.0
         while time.time() < deadline:
             if stop_event is not None and stop_event.is_set():
                 raise MuseGenerationError("客户端已断开连接，终止生成任务")
@@ -1303,10 +1319,13 @@ class MuseEngine:
                     # ...-presentation-video，此时 <video> 可能尚未挂上，_ATT_JS 的
                     # primary = v || img 会退回封面 img，src/w/h 全是静帧。
                     # 只认真正的视频源（vSrc / hasVideo / 视频扩展名）。
+                    # 2026-12-13 起新版页面在聊天里只画封面（data-hatch-video-wrapper，
+                    # <video> 要点开查看器才挂载）：这类附件先收为候选，真源由查看器取。
                     is_match = (
                         has_video
                         or bool(v_src)
                         or src.endswith((".mp4", ".webm", ".mov"))
+                        or bool(a.get("videoWrapper"))
                     )
                 else:
                     is_match = ("image" in tid) or (not has_video and not src.endswith((".mp4", ".webm", ".mov")))
@@ -1335,6 +1354,17 @@ class MuseEngine:
                         stable_src, stable_n = check_src, 0
                     if stable_n >= 1:
                         return att
+                elif (expect == "video" and not check_src and att.get("videoWrapper")
+                      and src and src not in baseline_sources
+                      and time.time() >= viewer_retry_at):
+                    # 聊天里只有封面：点开查看器取真正的 <video> 源，绝不拿封面冒充成品。
+                    viewer_retry_at = time.time() + 20.0
+                    resolved = self._open_video_viewer(src)
+                    if resolved:
+                        found = dict(att)
+                        found.update({"vSrc": resolved["src"], "w": resolved["w"],
+                                      "h": resolved["h"], "viewer": True})
+                        return found
             elapsed = time.time() - t_start
             cur_cnt = base_agent_cnt
             cur_txt = ""
@@ -1396,6 +1426,27 @@ class MuseEngine:
                 raise MuseGenerationError(
                     "提示词未成功送达后端（Still sending / Delivery not confirmed），终止等待并重试")
 
+            # 新版 muse 在会话没有 MuseGate 视频连接时，助手会只回一段文字并给出选项
+            # （「等 Muse 通道可用再生成…」/「仅本次改用内置通道生成…」），不点就永远等不到附件。
+            # 视频任务里自动点「内置通道」，点了之后继续等真正的视频。
+            if (expect == "video" and option_clicks < 3 and cur_cnt > base_agent_cnt
+                    and cur_txt and not has_stop and len(atts) <= base_att_cnt):
+                if cur_txt == option_txt:
+                    option_stable += 1
+                else:
+                    option_txt, option_stable = cur_txt, 0
+                if option_stable >= 3 and time.time() >= option_retry_at:
+                    option_retry_at = time.time() + 3.0
+                    clicked = self._click_builtin_option()
+                    if clicked:
+                        option_clicks += 1
+                        option_txt, option_stable = "", 0
+                        last_txt, txt_stable = "", 0
+                        refusal_last, refusal_stable = "", 0
+                        log.info("【视频通道】助手只回了文字并给出通道选项，已自动点击: %s", clicked)
+            else:
+                option_txt, option_stable = "", 0
+
             refusal_source = cur_txt if cur_cnt > base_agent_cnt else (
                 tail if seen_stop and not has_stop and elapsed > 20.0 else "")
             refusal = self._media_refusal_text(refusal_source, expect)
@@ -1439,6 +1490,148 @@ class MuseEngine:
                 raise MuseGenerationError(
                     "Muse 未建立视频任务线程，页面在提交结束后持续无响应（已提前停止等待）")
         return None
+
+    # ---------------- 视频查看器 / 通道选项 ----------------
+    # 2026-12-13 起 muse 聊天里的视频附件只画封面（data-hatch-video-ready="false"，
+    # 里面只有 <img>），<video> 要点开查看器（role=dialog）才挂载。封面绝不能当成品交付，
+    # 所以这里点开查看器、等对话框里出现真正可播放的 <video> 再返回它的源。
+    _OPEN_VIDEO_VIEWER_JS = r"""(function(src){
+      var img=[...document.querySelectorAll('img')].find(function(m){return (m.currentSrc||m.src||'')===src;});
+      if(!img) return 'no-poster';
+      var box=img.closest('[data-testid^="hatch-chat-attachment-presentation-"]');
+      var b=img.closest('button,[role=button]');
+      if(!b||!box||!box.contains(b)) return 'no-button';
+      if(b.disabled||b.getAttribute('aria-disabled')==='true') return 'disabled';
+      b.click(); return 'clicked';
+    })(%s)"""
+    _VIEWER_VIDEO_JS = r"""(function(stale){
+      var best=null;
+      document.querySelectorAll('video').forEach(function(v){
+        var s=v.currentSrc||v.src||'';
+        if(!s||stale.indexOf(s)!==-1) return;
+        // 只认查看器对话框里的视频：聊天缩略图和侧栏历史预览里的 <video> 都不算
+        if(!v.closest('[role=dialog],[aria-modal=true]')) return;
+        if(!(v.videoWidth>0)||!(v.videoHeight>0)) return;
+        if(!(v.duration>0)||!isFinite(v.duration)) return;
+        var area=v.videoWidth*v.videoHeight;
+        if(!best||area>best.area) best={src:s,w:v.videoWidth,h:v.videoHeight,area:area,dur:v.duration};
+      });
+      return JSON.stringify(best);
+    })(%s)"""
+    _DIALOG_VIDEO_SRCS_JS = (
+        "JSON.stringify([].slice.call(document.querySelectorAll("
+        "'[role=dialog] video,[aria-modal=true] video')).map(function(v){"
+        "return v.currentSrc||v.src||'';}))"
+    )
+
+    def _open_video_viewer(self, poster_src: str, timeout: float = 25.0) -> dict | None:
+        """点开视频封面，在查看器里等真正可播放的 <video>；取不到就关掉查看器返回 None。"""
+        if not self.page:
+            return None
+        # 上一个任务若残留了查看器，它里面的旧视频不算本次结果
+        try:
+            stale_raw = self.page.js(self._DIALOG_VIDEO_SRCS_JS)
+            stale = json.loads(stale_raw) if stale_raw else []
+        except Exception:  # noqa: BLE001
+            stale = []
+        try:
+            opened = self.page.js(self._OPEN_VIDEO_VIEWER_JS % json.dumps(poster_src))
+        except Exception as exc:  # noqa: BLE001
+            opened = "error: %s" % type(exc).__name__
+        if opened != "clicked":
+            log.warning("视频附件只有封面，没能打开查看器（%s）", opened)
+            return None
+        best, stable = None, 0
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            time.sleep(0.5)
+            try:
+                raw = self.page.js(self._VIEWER_VIDEO_JS % json.dumps(stale))
+                cur = json.loads(raw) if raw else None
+            except Exception:  # noqa: BLE001
+                cur = None
+            if not cur:
+                continue
+            if best and cur["src"] == best["src"]:
+                stable += 1
+            else:
+                best, stable = cur, 0
+            if stable >= 2:     # 同一个视频源稳定出现约 1 秒：已可取回
+                break
+        if not best:
+            self._close_viewer()
+            log.warning("查看器里没有出现可播放的视频，继续等待")
+            return None
+        return best
+
+    _BUILTIN_OPTION_JS = r"""(function(){
+      var bs=[].slice.call(document.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]'))
+        .filter(function(b){return /hatch-agent-bubble-bg/.test(b.className||'');});
+      if(!bs.length) return '';
+      var last=bs[bs.length-1];
+      function txt(e){return (e.innerText||e.textContent||'').replace(/\s+/g,' ').trim();}
+      var cands=[].slice.call(last.querySelectorAll(
+        'button,a,[role="button"],[role="option"],[role="menuitem"],[tabindex]'));
+      var hits=cands.filter(function(e){
+        var t=txt(e);
+        if(!t||t.length>160) return false;
+        if(!e.getClientRects().length) return false;
+        if(/MuseGate|不接|没接|待生成清单|拒绝|不要用|不用内置/.test(t)) return false;
+        return /内置|built[-\s]?in/i.test(t);
+      });
+      // 只点最深的命中元素，避免点到包住选项的大容器
+      var best=hits.filter(function(e){return !hits.some(function(o){return o!==e&&e.contains(o);});})[0];
+      if(!best) return '';
+      if(best.disabled||best.getAttribute('aria-disabled')==='true') return 'disabled';
+      var r=best.getBoundingClientRect();
+      best.click();
+      return JSON.stringify({t:txt(best), x:r.left+r.width/2, y:r.top+r.height/2});
+    })()"""
+    _ACTIVITY_JS = (
+        "(function(){"
+        "var bs=[].slice.call(document.querySelectorAll("
+        "'div[class*=\"hatch-chat-groupable-bubble\"]'))"
+        ".filter(function(b){return /hatch-agent-bubble-bg/.test(b.className||'');});"
+        "var lastTxt=bs.length?(bs[bs.length-1].innerText||''):'';"
+        "var stop=!!(document.querySelector('[data-testid=\"hatch-composer-stop-button\"]')"
+        "||document.querySelector('button[aria-label*=\"Stop\" i]')"
+        "||document.querySelector('button[aria-label*=\"停止\"]'));"
+        "return JSON.stringify({cnt:bs.length,len:lastTxt.length,stop:stop});})()"
+    )
+
+    def _click_builtin_option(self) -> str:
+        """助手气泡里出现「改用内置通道」类选项时点它；返回被点的文字，没有则返回空串。"""
+        if not self.page:
+            return ""
+        try:
+            before = self.page.js(self._ACTIVITY_JS) or ""
+            raw = self.page.js(self._BUILTIN_OPTION_JS) or ""
+        except Exception as exc:  # noqa: BLE001
+            log.debug("builtin option click: %s", exc)
+            return ""
+        if not raw or raw == "disabled":
+            return ""
+        try:
+            info = json.loads(raw)
+        except Exception:  # noqa: BLE001
+            return ""
+        label = (info.get("t") or "").strip()
+        time.sleep(1.5)
+        try:
+            after = self.page.js(self._ACTIVITY_JS) or ""
+        except Exception:  # noqa: BLE001
+            after = before
+        if after == before and info.get("x") is not None:
+            # JS click 没触发 React 事件：按坐标补一次真实鼠标点击
+            try:
+                for kind in ("mousePressed", "mouseReleased"):
+                    self.page.send("Input.dispatchMouseEvent",
+                                   {"type": kind, "x": info["x"], "y": info["y"],
+                                    "button": "left", "clickCount": 1})
+            except Exception as exc:  # noqa: BLE001
+                log.debug("builtin option real click: %s", exc)
+            time.sleep(1.0)
+        return label or "内置通道"
 
     @staticmethod
     def _clean_model_text(text: str, limit: int = 240) -> str:
@@ -1768,7 +1961,46 @@ class MuseEngine:
             log.warning("查看器里没有出现比 %sx%s 更大的图片，先返回缩略图", w, h)
         return best
 
+    _CLOSE_VIEWER_BTN_JS = (
+        "(function(){var d=document.querySelector('[role=dialog],[aria-modal=true]');"
+        "if(!d)return 'none';"
+        "var b=d.querySelector('button[aria-label=\"Close\" i],button[aria-label*=\"close\" i],"
+        "button[aria-label*=\"关闭\"]');"
+        "if(!b)return 'no-button';b.click();return 'clicked';})()"
+    )
+    _DIALOG_OPEN_JS = "!!document.querySelector('[role=dialog],[aria-modal=true]')"
+
     def _close_viewer(self):
+        """关掉媒体查看器。
+
+        视频查看器（data-hatch-media-lightbox）只认真实按键：JS 合成的 Escape 对它无效，
+        所以先点对话框里的 Close，没关掉再补一次真实 Escape 键，最后才退回旧的合成事件。
+        """
+        if not self.page:
+            return
+        try:
+            state = self.page.js(self._CLOSE_VIEWER_BTN_JS)
+        except Exception:  # noqa: BLE001
+            state = "error"
+        if state == "none":
+            return
+        for attempt in ("button", "key"):
+            if attempt == "key":
+                try:
+                    for kind in ("keyDown", "keyUp"):
+                        self.page.send("Input.dispatchKeyEvent",
+                                       {"type": kind, "key": "Escape", "code": "Escape",
+                                        "windowsVirtualKeyCode": 27, "nativeVirtualKeyCode": 27})
+                except Exception:  # noqa: BLE001
+                    pass
+            deadline = time.time() + 2.0
+            while time.time() < deadline:
+                try:
+                    if not self.page.js(self._DIALOG_OPEN_JS):
+                        return
+                except Exception:  # noqa: BLE001
+                    return
+                time.sleep(0.2)
         try:
             self.page.js(self._CLOSE_VIEWER_JS)
         except Exception:  # noqa: BLE001
@@ -2095,67 +2327,73 @@ class MuseEngine:
                 self._debug_dump("no-attachment")
                 raise MuseGenerationError("等待生成超时，未出现新的生成结果")
 
-            data = mime = url = None
-            selected_src = (att.get("vSrc") if expect == "video" else None) or att.get("src") or ""
-            out_w, out_h = att.get("w"), att.get("h")
-            full = self._full_image_src(att) if expect == "image" else None
-            if full:
-                try:
-                    data, mime, url = self.extract_bytes(full["src"], expect=expect)
-                    out_w, out_h = full["w"], full["h"]
-                    log.info("取到原图 %sx%s（聊天里的缩略图 %sx%s）", full["w"], full["h"], att.get("w"), att.get("h"))
-                except Exception:  # noqa: BLE001
-                    data = mime = url = None
-                    log.warning("原图读取失败，改用缩略图")
-                self._close_viewer()
             try:
-                if not data:
-                    data, mime, url = self.extract_bytes(selected_src, expect=expect)
-            except Exception:  # noqa: BLE001
-                self._debug_dump("extract-fail")
+                data = mime = url = None
+                selected_src = (att.get("vSrc") if expect == "video" else None) or att.get("src") or ""
+                out_w, out_h = att.get("w"), att.get("h")
+                full = self._full_image_src(att) if expect == "image" else None
+                if full:
+                    try:
+                        data, mime, url = self.extract_bytes(full["src"], expect=expect)
+                        out_w, out_h = full["w"], full["h"]
+                        log.info("取到原图 %sx%s（聊天里的缩略图 %sx%s）", full["w"], full["h"], att.get("w"), att.get("h"))
+                    except Exception:  # noqa: BLE001
+                        data = mime = url = None
+                        log.warning("原图读取失败，改用缩略图")
+                    self._close_viewer()
+                try:
+                    if not data:
+                        data, mime, url = self.extract_bytes(selected_src, expect=expect)
+                except Exception:  # noqa: BLE001
+                    self._debug_dump("extract-fail")
 
-            if data and hashlib.sha256(data).hexdigest() in upload_hashes:
-                log.warning("命中的附件是本次上传的参考素材，忽略并继续等待: %s", selected_src[:80])
-                baseline_sources |= {att.get(k) for k in ("src", "vSrc", "iSrc") if att.get(k)}
-                time.sleep(0.1)
-                continue
+                if data and hashlib.sha256(data).hexdigest() in upload_hashes:
+                    log.warning("命中的附件是本次上传的参考素材，忽略并继续等待: %s", selected_src[:80])
+                    baseline_sources |= {att.get(k) for k in ("src", "vSrc", "iSrc") if att.get(k)}
+                    time.sleep(0.1)
+                    continue
 
-            if data:
-                ext = self._pick_ext(mime, url, expect)
+                if data:
+                    ext = self._pick_ext(mime, url, expect)
+                    name = f"{uuid.uuid4().hex}{ext}"
+                    dst = os.path.join(self.cfg.media_dir, name)
+                    with open(dst, "wb") as f:
+                        f.write(data)
+                    kind = "video" if ext in (".mp4", ".webm", ".mov") else "image"
+                    if expect == "video" and kind != "video":
+                        raise MuseGenerationError(f"期望生成视频，但提取成品类型为图片 ({ext})，拒绝以图片冒充视频交付")
+                    return {"path": dst, "filename": name, "size": len(data), "ext": ext, "mime": mime,
+                            "kind": kind,
+                            "via": "blob", "attachment": att.get("tid"),
+                            "w": out_w, "h": out_h}
+
+                path = self._download_fallback(selected_src)
+                if not path:
+                    raise MuseGenerationError("已生成但未能取回文件")
+                with open(path, "rb") as f:
+                    digest = hashlib.sha256(f.read()).hexdigest()
+                if digest in upload_hashes:
+                    os.remove(path)
+                    log.warning("下载到的文件是本次上传的参考素材，忽略并继续等待")
+                    baseline_sources |= {att.get(k) for k in ("src", "vSrc", "iSrc") if att.get(k)}
+                    time.sleep(0.1)
+                    continue
+                ext = os.path.splitext(path)[1].lower() or ".bin"
                 name = f"{uuid.uuid4().hex}{ext}"
                 dst = os.path.join(self.cfg.media_dir, name)
-                with open(dst, "wb") as f:
-                    f.write(data)
+                shutil.move(path, dst)
                 kind = "video" if ext in (".mp4", ".webm", ".mov") else "image"
                 if expect == "video" and kind != "video":
-                    raise MuseGenerationError(f"期望生成视频，但提取成品类型为图片 ({ext})，拒绝以图片冒充视频交付")
-                return {"path": dst, "filename": name, "size": len(data), "ext": ext, "mime": mime,
+                    raise MuseGenerationError(f"期望生成视频，但下载成品类型为图片 ({ext})，拒绝以图片冒充视频交付")
+                return {"path": dst, "filename": name, "size": os.path.getsize(dst), "ext": ext, "mime": "",
                         "kind": kind,
-                        "via": "blob", "attachment": att.get("tid"),
-                        "w": out_w, "h": out_h}
-
-            path = self._download_fallback(selected_src)
-            if not path:
-                raise MuseGenerationError("已生成但未能取回文件")
-            with open(path, "rb") as f:
-                digest = hashlib.sha256(f.read()).hexdigest()
-            if digest in upload_hashes:
-                os.remove(path)
-                log.warning("下载到的文件是本次上传的参考素材，忽略并继续等待")
-                baseline_sources |= {att.get(k) for k in ("src", "vSrc", "iSrc") if att.get(k)}
-                time.sleep(0.1)
-                continue
-            ext = os.path.splitext(path)[1].lower() or ".bin"
-            name = f"{uuid.uuid4().hex}{ext}"
-            dst = os.path.join(self.cfg.media_dir, name)
-            shutil.move(path, dst)
-            kind = "video" if ext in (".mp4", ".webm", ".mov") else "image"
-            if expect == "video" and kind != "video":
-                raise MuseGenerationError(f"期望生成视频，但下载成品类型为图片 ({ext})，拒绝以图片冒充视频交付")
-            return {"path": dst, "filename": name, "size": os.path.getsize(dst), "ext": ext, "mime": "",
-                    "kind": kind,
-                    "via": "download", "attachment": att.get("tid"),
-                    "w": att.get("w"), "h": att.get("h")}
+                        "via": "download", "attachment": att.get("tid"),
+                        "w": att.get("w"), "h": att.get("h")}
+            finally:
+                # 视频结果是从查看器里取的：无论成功失败都关掉查看器，
+                # 免得残留对话框里的旧视频被下一个任务当成结果。
+                if att.get("viewer"):
+                    self._close_viewer()
         raise MuseGenerationError("页面只返回了本次上传的参考素材，未出现新的生成结果")
 
     @staticmethod
@@ -2182,6 +2420,10 @@ class MuseEngine:
                 ".filter(b=>b.offsetParent!==null)"
                 ".map(b=>b.getAttribute('aria-label')||b.innerText.trim().slice(0,20))"
                 ".filter(Boolean).slice(-40),"
+                "agentHtml:(()=>{var bs=[...document.querySelectorAll('div[class*=\"hatch-chat-groupable-bubble\"]')]"
+                ".filter(b=>/hatch-agent-bubble-bg/.test(b.className||''));"
+                "return bs.length?(bs[bs.length-1].outerHTML||'').slice(0,6000):'';})(),"
+                "dialogs:[...document.querySelectorAll('[role=dialog],[aria-modal=true]')].length,"
                 "tail:document.body.innerText.slice(-500)})")
             with open(os.path.join(self.cfg.data_dir, f"debug-{tag}.json"), "w",
                       encoding="utf-8") as f:
