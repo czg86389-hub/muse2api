@@ -10,11 +10,34 @@ import uuid
 
 from proxy import public_proxy
 
-_LOCK = threading.Lock()
+_LOCK = threading.RLock()
 
 # 登录会话存在性检查；可用性仍须经上游认证（与 engine 一致）
 # hatch_vml 是可选工作区令牌，缺失不能据此拒绝会话导入
 ESSENTIAL_COOKIES = ("hatch_sess",)
+ONE_TAP_COOKIE = "__Host-hatch_one_tap"
+DEVICE_COOKIE = "hatch_native_auth_device"
+
+# 登录态瞬时握手 cookie（仅在 /api/auth/native/* 10 分钟窗口内使用，落盘保存会残留负有效期垃圾）
+EPHEMERAL_AUTH_COOKIES = frozenset({
+    "hatch_native_auth_csrf",
+    "hatch_native_auth_state",
+    "hatch_native_auth_temp",
+    "hatch_native_auth_save_login",
+    "hatch_native_auth_provider_sso",
+    "hatch_native_auth_provider_disclosure",
+    "hatch_native_auth_provider_completion",
+    "oauth_csrf_token",
+    "hatch_post_login_oauth_url",
+})
+
+# One-Tap 静默免密续签提前量：
+#   - hatch_sess 寿命 30 天（/api/session 仅续签 48h hatch_vml，不延长 hatch_sess），剩 <15 天提前续签
+#   - hatch_native_auth_device 寿命 30 天，剩 <15 天提前续签
+#   - __Host-hatch_one_tap 寿命 90 天，剩 <30 天提前续签
+SESS_RENEW_THRESHOLD = 15 * 86400
+DEVICE_RENEW_THRESHOLD = 15 * 86400
+ONETAP_RENEW_THRESHOLD = 30 * 86400
 
 
 def _is_pos(v) -> bool:
@@ -24,10 +47,43 @@ def _is_pos(v) -> bool:
         return False
 
 
-# hatch_vml 固定约 2 天，且不因使用而延长 —— 它就是决定账号寿命的那条 cookie。
-# 实测对照：生成前后 synced_at 变了、也捞到新 cookie，但 4 条核心 cookie 的
-# expires 一动不动。所以拿不到 hatch_vml 的 expires 时，按「导入时间 + 2 天」估算，
-# 而不是退回到 hatch_native_auth_device 的 30 天（那个不决定生死，会误导用户）。
+def clean_auth_cookies(cookies: dict | None,
+                       cookies_exp: dict | None = None) -> tuple[dict, dict]:
+    """清理瞬时认证握手 cookie 与无效过期时间戳，保留有效业务及免密续签凭据。"""
+    ck = {k: v for k, v in (cookies or {}).items()
+          if v and k not in EPHEMERAL_AUTH_COOKIES}
+    ce = {k: int(v) for k, v in (cookies_exp or {}).items()
+          if _is_pos(v) and k not in EPHEMERAL_AUTH_COOKIES}
+    return ck, ce
+
+
+def needs_one_tap_renewal(cookies: dict | None,
+                          cookies_exp: dict | None = None,
+                          now: float | None = None) -> bool:
+    """判断账号是否具备 __Host-hatch_one_tap 且已进入静默免密续签窗口。"""
+    ck = cookies or {}
+    if not ck.get(ONE_TAP_COOKIE):
+        return False
+    ce = cookies_exp or {}
+    now_ts = int(time.time() if now is None else now)
+    ot_exp = ce.get(ONE_TAP_COOKIE)
+    if _is_pos(ot_exp) and int(ot_exp) <= now_ts:
+        return False
+    if not ck.get("hatch_sess"):
+        return True
+    sess_exp = ce.get("hatch_sess")
+    if _is_pos(sess_exp) and (int(sess_exp) - now_ts) < SESS_RENEW_THRESHOLD:
+        return True
+    dev_exp = ce.get(DEVICE_COOKIE)
+    if ck.get(DEVICE_COOKIE) and _is_pos(dev_exp) and (int(dev_exp) - now_ts) < DEVICE_RENEW_THRESHOLD:
+        return True
+    if _is_pos(ot_exp) and (int(ot_exp) - now_ts) < ONETAP_RENEW_THRESHOLD:
+        return True
+    return False
+
+
+# hatch_vml 固定约 2 天（由 /api/session 续签），hatch_sess 固定 30 天（由 One-Tap 免密续签）。
+# 账号实际可用截止时间取决于两者中较早到期的一条，避免 hatch_sess 临期时仍虚报「剩 48 小时」。
 VML_TTL = 2 * 86400
 
 
@@ -66,11 +122,17 @@ def account_expiry(cookies_exp: dict | None,
     """
     ce = cookies_exp or {}
     vml = ce.get("hatch_vml")
+    sess = ce.get("hatch_sess")
     if _is_pos(vml):
-        return int(vml)
-    if base_ts:
-        return int(base_ts) + VML_TTL
-    return min_expiry(ce)
+        exp = int(vml)
+    elif base_ts:
+        exp = int(base_ts) + VML_TTL
+    else:
+        exp = min_expiry(ce)
+    if _is_pos(sess):
+        sess_ts = int(sess)
+        exp = min(exp, sess_ts) if exp is not None else sess_ts
+    return exp
 
 
 def _read(path: str, default):
@@ -99,11 +161,15 @@ def _write(path: str, obj):
 class Store:
     def __init__(self, cfg):
         self.cfg = cfg
+        self._last_task_disk_write = 0.0
         self.accounts: list[dict] = _read(cfg.accounts_file, [])
         for a in self.accounts:
-            ce = a.get("cookies_exp") or {}
-            if _is_pos(ce.get("hatch_vml")):
-                a["expires_at"] = int(ce["hatch_vml"])
+            ck, ce = clean_auth_cookies(a.get("cookies"), a.get("cookies_exp"))
+            a["cookies"] = ck
+            a["cookies_exp"] = ce
+            if _is_pos(ce.get("hatch_vml")) or _is_pos(ce.get("hatch_sess")):
+                a["expires_at"] = account_expiry(
+                    ce, a.get("expiry_anchor") or a.get("created_at"))
         self.tasks: dict[str, dict] = _read(cfg.tasks_file, {})
 
     # ---------- 账号 ----------
@@ -111,10 +177,9 @@ class Store:
                     cookies_exp: dict | None = None) -> dict:
         with _LOCK:
             aid = uuid.uuid4().hex[:12]
-            exp = {k: int(v) for k, v in (cookies_exp or {}).items()
-                   if _is_pos(v)}
+            ck, exp = clean_auth_cookies(cookies, cookies_exp)
             now = int(time.time())
-            acc = {"id": aid, "label": label or aid, "cookies": cookies,
+            acc = {"id": aid, "label": label or aid, "cookies": ck,
                    "cookies_exp": exp, "expires_at": account_expiry(exp, now),
                    "expiry_anchor": None,
                    "enabled": True, "created_at": now,
@@ -132,19 +197,30 @@ class Store:
         return item
 
     def list_accounts(self) -> list[dict]:
-        out = []
-        for a in self.accounts:
-            item = self.public_account(a)
-            ce = a.get("cookies_exp") or {}
-            if _is_pos(ce.get("hatch_vml")):
-                item["expires_at"] = int(ce["hatch_vml"])
-            item["cookie_count"] = len(a.get("cookies", {}))
-            item["essential_ok"] = all(
-                a.get("cookies", {}).get(n) for n in ESSENTIAL_COOKIES)
-            # 有效期是 hatch_vml 的实测 expires，还是按「2 天寿命」推算的
-            item["expires_estimated"] = not _is_pos(ce.get("hatch_vml"))
-            out.append(item)
-        return out
+        with _LOCK:
+            now = int(time.time())
+            out = []
+            for a in self.accounts:
+                item = self.public_account(a)
+                ck = a.get("cookies") or {}
+                ce = a.get("cookies_exp") or {}
+                if _is_pos(ce.get("hatch_vml")) or _is_pos(ce.get("hatch_sess")):
+                    item["expires_at"] = account_expiry(
+                        ce, a.get("expiry_anchor") or a.get("created_at"))
+                item["vml_expires_at"] = int(ce["hatch_vml"]) if _is_pos(ce.get("hatch_vml")) else None
+                item["sess_expires_at"] = int(ce["hatch_sess"]) if _is_pos(ce.get("hatch_sess")) else None
+                item["onetap_expires_at"] = int(ce[ONE_TAP_COOKIE]) if _is_pos(ce.get(ONE_TAP_COOKIE)) else None
+                item["device_expires_at"] = int(ce[DEVICE_COOKIE]) if _is_pos(ce.get(DEVICE_COOKIE)) else None
+                item["one_tap_ready"] = bool(ck.get(ONE_TAP_COOKIE)) and (
+                    not _is_pos(ce.get(ONE_TAP_COOKIE)) or int(ce[ONE_TAP_COOKIE]) > now
+                )
+                item["one_tap_due"] = needs_one_tap_renewal(ck, ce, now)
+                item["cookie_count"] = len(ck)
+                item["essential_ok"] = all(ck.get(n) for n in ESSENTIAL_COOKIES)
+                # 有效期是 hatch_vml 的实测 expires，还是按「2 天寿命」推算的
+                item["expires_estimated"] = not _is_pos(ce.get("hatch_vml"))
+                out.append(item)
+            return out
 
     def delete_account(self, aid: str) -> bool:
         with _LOCK:
@@ -225,10 +301,11 @@ class Store:
             _write(self.cfg.accounts_file, self.accounts)
 
     def get_account(self, aid: str) -> dict | None:
-        for a in self.accounts:
-            if a["id"] == aid:
-                return a
-        return None
+        with _LOCK:
+            for a in self.accounts:
+                if a["id"] == aid:
+                    return a
+            return None
 
     def update_account(self, aid: str, **kw) -> dict | None:
         """更新标签 / 启用状态 / cookies / 有效期等；值为 None 的字段跳过。
@@ -242,6 +319,10 @@ class Store:
         with _LOCK:
             for a in self.accounts:
                 if a["id"] == aid:
+                    if "cookies" in kw and kw["cookies"] is not None:
+                        kw["cookies"], _ = clean_auth_cookies(kw["cookies"], None)
+                    if "cookies_exp" in kw and kw["cookies_exp"] is not None:
+                        _, kw["cookies_exp"] = clean_auth_cookies(None, kw["cookies_exp"])
                     for k, v in kw.items():
                         if v is not None or k == "ok":
                             a[k] = v
@@ -258,23 +339,24 @@ class Store:
         return None
 
     def stats(self) -> dict:
-        now = int(time.time())
-        total = len(self.accounts)
-        enabled = sum(1 for a in self.accounts if a.get("enabled", True))
-        bad = sum(1 for a in self.accounts
-                  if a.get("enabled", True) and a.get("ok") is False)
-        healthy = sum(1 for a in self.accounts
-                      if a.get("enabled", True) and a.get("ok") is True)
-        expiring = sum(1 for a in self.accounts
-                       if a.get("enabled", True)
-                       and a.get("expires_at")
-                       and a["expires_at"] - now < 3 * 86400)
-        expired = sum(1 for a in self.accounts
-                      if a.get("enabled", True)
-                      and a.get("expires_at") and a["expires_at"] <= now)
-        return {"total": total, "enabled": enabled, "disabled": total - enabled,
-                "healthy": healthy, "error": bad,
-                "expiring": expiring, "expired": expired}
+        with _LOCK:
+            now = int(time.time())
+            total = len(self.accounts)
+            enabled = sum(1 for a in self.accounts if a.get("enabled", True))
+            bad = sum(1 for a in self.accounts
+                      if a.get("enabled", True) and a.get("ok") is False)
+            healthy = sum(1 for a in self.accounts
+                          if a.get("enabled", True) and a.get("ok") is True)
+            expiring = sum(1 for a in self.accounts
+                           if a.get("enabled", True)
+                           and a.get("expires_at")
+                           and a["expires_at"] - now < 3 * 86400)
+            expired = sum(1 for a in self.accounts
+                          if a.get("enabled", True)
+                          and a.get("expires_at") and a["expires_at"] <= now)
+            return {"total": total, "enabled": enabled, "disabled": total - enabled,
+                    "healthy": healthy, "error": bad,
+                    "expiring": expiring, "expired": expired}
 
     # ---------- 任务 ----------
     def create_task(self, kind: str, prompt: str) -> dict:
@@ -285,6 +367,7 @@ class Store:
                  "updated_at": int(time.time()), "result": None, "error": None}
             self.tasks[tid] = t
             _write(self.cfg.tasks_file, self.tasks)
+            self._last_task_disk_write = time.monotonic()
             return t
 
     def update_task(self, tid: str, **kw):
@@ -292,18 +375,31 @@ class Store:
             t = self.tasks.get(tid)
             if not t:
                 return None
+            old_progress = t.get("progress") or 0
             t.update(kw)
             t["updated_at"] = int(time.time())
-            _write(self.cfg.tasks_file, self.tasks)
+            progress_only = bool(kw) and set(kw.keys()) <= {"progress", "queue_elapsed"}
+            now_mono = time.monotonic()
+            new_progress = t.get("progress") or 0
+            should_flush = (
+                not progress_only
+                or abs(float(new_progress) - float(old_progress)) >= 10
+                or (now_mono - self._last_task_disk_write) >= 3.0
+            )
+            if should_flush:
+                _write(self.cfg.tasks_file, self.tasks)
+                self._last_task_disk_write = now_mono
             return t
 
     def get_task(self, tid: str) -> dict | None:
-        return self.tasks.get(tid)
+        with _LOCK:
+            return self.tasks.get(tid)
 
     def list_tasks(self, limit: int = 50) -> list[dict]:
-        items = sorted(self.tasks.values(),
-                       key=lambda t: t.get("created_at") or 0, reverse=True)
-        return items[:limit]
+        with _LOCK:
+            items = sorted(self.tasks.values(),
+                           key=lambda t: t.get("created_at") or 0, reverse=True)
+            return items[:limit]
 
     def delete_task(self, tid: str) -> bool:
         with _LOCK:

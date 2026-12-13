@@ -8,7 +8,7 @@
   <img src="https://img.shields.io/badge/License-MIT-orange" alt="License" />
 </p>
 
-将 **[muse.ai](https://muse.ai/)** 网页端的前沿多模态能力逆向工程封装为标准的 **OpenAI 兼容 RESTful API**。通过无头浏览器 CDP 协议穿透、热备 WebSocket 隧道复用与动态 Session 管理，原生支持文本对话（2~3 秒级流式首字响应）、文生图、图生图编辑、文生视频、首帧图生视频，并提供多账号池亲和轮转、全自动 48 小时会话续期与云端 VM 唤醒保活，以及配套 Chrome 一键导号扩展。
+将 **[muse.ai](https://muse.ai/)** 网页端的前沿多模态能力逆向工程封装为标准的 **OpenAI 兼容 RESTful API**。通过无头浏览器 CDP 协议穿透、热备 WebSocket 隧道复用与动态 Session 管理，原生支持文本对话（2~3 秒级流式首字响应）、文生图、图生图编辑、文生视频、首帧图生视频，并提供多账号池亲和轮转、双层全自动保活（48 小时 VM 续租 + 原生 One-Tap 30/90 天静默免密续签），以及配套 Chrome 一键导号扩展。
 
 ---
 
@@ -36,6 +36,17 @@ Upload one product photo and get talking-head sales videos, story-style ad short
 
 
 ---
+
+
+## v1.6.15 升级事项
+
+- **修复视频生成超时与内置通道确认拦截（#81、#82、#86、#79）**：适配 `muse.ai` 2026-12 聊天视频懒加载封面卡片改版（`data-hatch-video-wrapper`），自动打开媒体查看器提取真实 `<video>` 视频流并可靠关闭弹窗；提示词预授权且自动点击「改用内置通道」选项；修复「已按你上传的那张图作为第一帧生成」中文回复在附件延迟挂载前被误判为纯文字拒答的问题。
+- **双层静默保活与 One-Tap 30/90 天自动免密续签**：`muse.ai/api/session` 仅续签 48 小时 `hatch_vml` 工作区租约，不延长 30 天 `hatch_sess` 主登录态。现打通原生 One-Tap 免密续签协议：当 `hatch_sess`（`<15 天`）、`hatch_native_auth_device`（`<15 天`）或 `__Host-hatch_one_tap`（`<30 天`）临期，或遇到 `HTTP 401` 时，自动按账号独立代理静默刷新 **30 天 `hatch_sess` + 90 天 `__Host-hatch_one_tap`**；有效期改为 `min(hatch_vml, hatch_sess)` 并在管理台展示 `会话 30d · 免密✓`。
+- **对话多模态看图、长检索不断流与弱网重导航（#22、#77、#61、#85、#84）**：`/v1/chat/completions` 与 `/v1/responses` 支持标准 `image_url` / `input_image` 真实图片上传；放宽助手后台检索阶段（Stop 按钮仍在时）流式等待阈值至 90 秒，防止多阶段排查在 5 秒停顿后被提前截断；`ensure_page` 在 `login_wait > 20s` 时支持两阶段自动重发 `Page.navigate`。
+- **Windows 裸机一键部署与底层加固（#59）**：新增 `deploy/windows/muse2api.bat` 与 `muse2api.ps1` 控制脚本；修复 Chromium CDP `__Host-` 前缀 Cookie 注入丢失及浏览器回写伪造 7 天有效期问题；`Store` 全面加 `RLock`、任务进度写盘节流并定时回收超期临时下载目录。
+- **自 v1.6.12 以来的其它新增能力（v1.6.13 ~ v1.6.14）**：新增 OpenAI 兼容 `GET /v1/videos/{task_id}/content` 视频流端点（#72）、Anthropic `/v1/messages` 纯文本接口与 `x-api-key` 鉴权（#65）、多参考图逐张顺序上传确认（#71）、上游过载时双账号并行竞速生视频（Video Hedge）以及全新侧边栏管理台 UI（#74）。**只需更新服务，浏览器扩展（1.0.3）与油猴脚本（1.1.2）无需升级。**
+
+Lazy-loaded video viewer extraction & built-in channel auto-pick (#81, #82, #86, #79), native One-Tap 30d/90d silent session renewal over per-account proxies, multimodal `image_url` / `input_image` support in `/v1/chat/completions` & `/v1/responses` (#22, #77), multi-stage retrieval stream persistence (#61, #85), two-stage `Page.navigate` retry (#84), and Windows 10/11 bare-metal control scripts (#59). Update the service only; the extension (`1.0.3`) and userscript (`1.1.2`) are unchanged.
 
 
 ## v1.6.12 升级事项

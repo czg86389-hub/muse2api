@@ -40,18 +40,28 @@ async function queryQuota(aid, btn){
 function expiryBadge(a){
   const ts = a && a.expires_at;
   if (!ts) return '<span class="badge mute" title="未记录有效期">未知</span>';
+  const nowSec = Math.floor(Date.now() / 1000);
   const est = a.expires_estimated
     ? '（按 hatch_vml 约 2 天寿命推算，未取到精确 expires）'
-    : '（hatch_vml 实测到期时间）';
-  const left = ts - Math.floor(Date.now() / 1000);
-  if (left <= 0) return `<span class="badge bad" title="已于 ${fmtTime(ts)} 过期${est}">已过期</span>`;
+    : '（VM 租约 / 登录会话实测最早到期时间）';
+  let tip = `当前租约到期：${fmtTime(ts)}${est}`;
+  if (a.sess_expires_at) tip += `\n登录会话 (hatch_sess)：${fmtTime(a.sess_expires_at)}`;
+  if (a.onetap_expires_at) tip += `\n免密续签令牌 (One-Tap)：${fmtTime(a.onetap_expires_at)}`;
+  else if (a.one_tap_ready) tip += `\n免密续签令牌 (One-Tap)：已就绪`;
+  const left = ts - nowSec;
+  if (left <= 0) return `<span class="badge bad" title="${esc(tip)}">已过期</span>`;
   const days = left / 86400;
-  // 保留一位小数，别把「还剩 1.9 天」显示成「剩 1 天」（会让人以为快没了）
   const txt = days >= 1
     ? `剩 ${days >= 10 ? Math.round(days) : days.toFixed(1)} 天`
     : `剩 ${Math.max(1, Math.floor(left / 3600))} 小时`;
-  const cls = days < 1 ? 'bad' : days < 3 ? 'warn' : 'ok';
-  return `<span class="badge ${cls}" title="到期时间：${fmtTime(ts)}${est}">${txt}</span>`;
+  const cls = days < 1 ? 'bad' : (days < 1.5 && !a.one_tap_ready) ? 'warn' : 'ok';
+  let sub = '';
+  if (a.sess_expires_at){
+    const sDays = Math.max(0, Math.round((a.sess_expires_at - nowSec) / 86400));
+    const ot = a.one_tap_ready ? ' · 免密✓' : '';
+    sub = `<div class="mono" style="font-size:10px;color:var(--muted);margin-top:2px">会话 ${sDays}d${ot}</div>`;
+  }
+  return `<span class="badge ${cls}" title="${esc(tip)}">${txt}</span>${sub}`;
 }
 
 /* ================= 账号池 ================= */

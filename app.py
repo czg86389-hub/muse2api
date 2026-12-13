@@ -55,7 +55,15 @@ from engine import (ESSENTIAL_COOKIES, MAX_REFERENCE_IMAGE_BYTES,
                     REFERENCE_MIME_EXT, MuseAuthError, MuseEngine, MuseGenerationError,
                     MuseModelRefusalError, RefImageSafetyError, reference_kind)
 from engine import MuseProxyError, MuseServiceBusyError, MuseSessionUnavailable
-from store import Store, account_expiry, min_expiry
+import shutil
+from store import (
+    EPHEMERAL_AUTH_COOKIES,
+    Store,
+    account_expiry,
+    clean_auth_cookies,
+    min_expiry,
+    needs_one_tap_renewal,
+)
 from generation_timing import QueuePolicy, QueueSettings, TaskTiming
 from proxy import normalize_server, request_proxy_context, split_proxy_url
 from thumbnails import (VIDEO_FORMATS, ThumbnailUnavailable, clear_thumbnail,
@@ -393,9 +401,10 @@ def _persist_session_cookies(acc_id: str, cookies: dict, cookies_exp: dict | Non
     acc = store.get_account(acc_id)
     if not acc or not cookies:
         return
-    merged = {**(acc.get("cookies") or {}), **{k: v for k, v in cookies.items() if v}}
-    exps = {**(acc.get("cookies_exp") or {}),
-            **{k: v for k, v in (cookies_exp or {}).items() if v}}
+    merged_raw = {**(acc.get("cookies") or {}), **{k: v for k, v in cookies.items() if v}}
+    exps_raw = {**(acc.get("cookies_exp") or {}),
+                **{k: v for k, v in (cookies_exp or {}).items() if v}}
+    merged, exps = clean_auth_cookies(merged_raw, exps_raw)
     if merged == (acc.get("cookies") or {}) and exps == (acc.get("cookies_exp") or {}):
         return
     # synced_at / last_keepalive mean "session confirmed"; rotation alone does not.
@@ -406,8 +415,8 @@ engine.cookie_sink = _persist_session_cookies
 
 
 def _renew_and_persist(acc_id: str, wake_vm: bool = True, force: bool = False) -> dict | None:
-    """调用 /api/session 续签账号 cookie 并写回 store，返回最新账号 dict。
-    近期（10分钟内）已续签且状态正常的账号直接复用，避免每次请求阻塞 2~3 秒 HTTP 往返。"""
+    """调用双层静默续签（One-Tap 30d 免密续签 + /api/session 48h VM 续签）并写回 store。
+    近期（10分钟内）已续签、状态正常且无需 One-Tap 续签的账号直接复用。"""
     acc = store.get_account(acc_id)
     if not acc or not acc.get("cookies"):
         return acc
@@ -417,7 +426,8 @@ def _renew_and_persist(acc_id: str, wake_vm: bool = True, force: bool = False) -
         int(acc.get("last_keepalive") or 0),
         int(engine._last_http_renew.get(acc_id, 0)),
     )
-    if not force and acc.get("ok") is True and (now - last_sync) < 600:
+    if (not force and acc.get("ok") is True and (now - last_sync) < 600
+            and not needs_one_tap_renewal(acc["cookies"], acc.get("cookies_exp"), now)):
         engine._last_http_renew[acc_id] = last_sync
         return acc
     try:
@@ -429,7 +439,8 @@ def _renew_and_persist(acc_id: str, wake_vm: bool = True, force: bool = False) -
                                  cookies_exp=res.get("cookies_exp"),
                                  ok=True if res.get("ok") else acc.get("ok"),
                                  synced_at=int(now))
-            store.touch_keepalive(acc_id, True, f"会话正常 (VM: {res.get('vm_state') or 'RUNNING'})")
+            ot_tag = " · 免密续签30天" if res.get("one_tap_renewed") else ""
+            store.touch_keepalive(acc_id, True, f"会话正常{ot_tag} (VM: {res.get('vm_state') or 'RUNNING'})")
     except MuseAuthError as exc:
         store.mark(acc_id, False, str(exc))
         raise
@@ -1202,15 +1213,22 @@ def _sync_cookies(acc_id: str) -> dict:
         if not acc:
             return {"synced": 0}
         cur = dict(acc.get("cookies") or {})
-        new_vals = {k: v["value"] for k, v in live.items() if v.get("value")}
-        # 有效期要「合并」而不是「覆盖」：会话 cookie 读回的 expires 是 -1，
-        # 若整体覆盖会把原有有效期记录清空（实测踩过这个坑）。
+        new_vals = {k: v["value"] for k, v in live.items()
+                    if v.get("value") and k not in EPHEMERAL_AUTH_COOKIES}
+        # 有效期要「合并」而不是「覆盖」：核心认证 cookie 仅在值实际发生轮换或原先无记录时才采信浏览器读回的 expires
+        _CORE_AUTH_KEYS = {"hatch_sess", "hatch_vml", "__Host-hatch_one_tap",
+                           "hatch_native_auth_device", "hatch_gw"}
         exps = dict(acc.get("cookies_exp") or {})
-        exps.update({k: v["expires"] for k, v in live.items()
-                     if _pos(v.get("expires"))})
+        for k, v in live.items():
+            if k in EPHEMERAL_AUTH_COOKIES or not _pos(v.get("expires")):
+                continue
+            if k in _CORE_AUTH_KEYS and k in exps and cur.get(k) == v.get("value"):
+                continue
+            exps[k] = int(v["expires"])
         changed = sum(1 for k, v in new_vals.items() if cur.get(k) != v)
-        store.update_account(acc_id, cookies={**cur, **new_vals},
-                             cookies_exp=exps, synced_at=int(time.time()))
+        merged_ck, merged_exp = clean_auth_cookies({**cur, **new_vals}, exps)
+        store.update_account(acc_id, cookies=merged_ck,
+                             cookies_exp=merged_exp, synced_at=int(time.time()))
         updated = store.get_account(acc_id) or {}
         return {"synced": len(new_vals), "changed": changed,
                 "expires_at": updated.get("expires_at")}
@@ -2935,7 +2953,8 @@ def _probe_account_sync(aid: str, check_quota: bool = False) -> dict:
                 synced_at=int(time.time()),
             )
             vm_state = res.get("vm_state") or "RUNNING"
-            store.touch_keepalive(aid, True, f"会话有效 · 自动保活 (VM: {vm_state})")
+            ot_note = "免密续签30天 · " if res.get("one_tap_renewed") else ""
+            store.touch_keepalive(aid, True, f"会话有效 · {ot_note}自动保活 (VM: {vm_state})")
             quota = acc.get("quota")
             if check_quota and GEN_LOCK.acquire(blocking=False):
                 try:
@@ -2951,6 +2970,7 @@ def _probe_account_sync(aid: str, check_quota: bool = False) -> dict:
                 finally:
                     GEN_LOCK.release()
             updated = store.get_account(aid) or {}
+            updated_exp = updated.get("cookies_exp") or {}
             return {
                 "ok": True,
                 "id": aid,
@@ -2958,7 +2978,10 @@ def _probe_account_sync(aid: str, check_quota: bool = False) -> dict:
                 "vm_id": res.get("vm_id"),
                 "vm_state": vm_state,
                 "wake_ok": res.get("wake_ok"),
+                "one_tap_renewed": bool(res.get("one_tap_renewed")),
                 "expires_at": updated.get("expires_at"),
+                "sess_expires_at": updated_exp.get("hatch_sess"),
+                "onetap_expires_at": updated_exp.get("__Host-hatch_one_tap"),
                 "quota": quota,
             }
     except HTTPException as exc:
@@ -2996,6 +3019,7 @@ async def run_keepalive_all(force: bool = False) -> dict:
                 needs_run = (
                     force
                     or not last_ka
+                    or bool(a.get("one_tap_due"))
                     or ((now - last_ka) > 6 * 3600 and
                         (not exp_at or exp_at - now < 36 * 3600 or
                          a.get("ok") is not True))
@@ -3050,10 +3074,49 @@ def _warmup_browser_sync():
         GEN_LOCK.release()
 
 
+def _cleanup_storage_sync() -> dict:
+    """定期回收残留临时下载目录，并按可选 MUSE2API_MEDIA_RETENTION_DAYS 清理超期媒体文件。"""
+    now = time.time()
+    removed_temp = 0
+    removed_media = 0
+    dl_ttl = getattr(CFG, "download_temp_ttl", 7200) or 7200
+    if os.path.isdir(CFG.download_dir):
+        for name in os.listdir(CFG.download_dir):
+            p = os.path.join(CFG.download_dir, name)
+            try:
+                if now - os.stat(p).st_mtime > dl_ttl:
+                    if os.path.isdir(p):
+                        shutil.rmtree(p, ignore_errors=True)
+                    else:
+                        os.remove(p)
+                    removed_temp += 1
+            except OSError:
+                pass
+    retention_days = getattr(CFG, "media_retention_days", 0) or 0
+    if retention_days > 0 and os.path.isdir(CFG.media_dir):
+        cutoff = now - retention_days * 86400
+        for name in os.listdir(CFG.media_dir):
+            p = os.path.join(CFG.media_dir, name)
+            try:
+                if os.path.isfile(p) and os.stat(p).st_mtime < cutoff:
+                    os.remove(p)
+                    _clear_media_thumbnail(name)
+                    removed_media += 1
+            except OSError:
+                pass
+    if removed_temp or removed_media:
+        log.info("【存储回收】已清理临时下载目录 %d 项，超期媒体 %d 项", removed_temp, removed_media)
+    return {"removed_temp": removed_temp, "removed_media": removed_media}
+
+
 async def _keepalive_loop():
-    """后台常驻守护任务：每 15 分钟轮询一次账号健康状态并保持 VM 热备，同时静默同步仓库更新。"""
-    log.info("【自动保活守护进程】已启动，检测周期: 15 分钟")
+    """后台常驻守护任务：每 15 分钟轮询一次账号健康状态（48h VM 保活 + 30d One-Tap 免密续签）。"""
+    log.info("【自动保活守护进程】已启动，检测周期: 15 分钟（已启用 One-Tap 30d/90d 自动免密续签）")
     await asyncio.sleep(1)
+    try:
+        await asyncio.to_thread(_cleanup_storage_sync)
+    except Exception:
+        pass
     try:
         await asyncio.to_thread(_check_update_sync, True)
     except Exception:
@@ -3062,7 +3125,14 @@ async def _keepalive_loop():
         await asyncio.to_thread(_warmup_browser_sync)
     except Exception as e:  # noqa: BLE001
         log.warning("【浏览器预热】异常: %s", e)
+    tick = 0
     while True:
+        tick += 1
+        if tick % 4 == 0:
+            try:
+                await asyncio.to_thread(_cleanup_storage_sync)
+            except Exception:
+                pass
         try:
             await asyncio.to_thread(_check_update_sync, True)
         except Exception:
@@ -3341,11 +3411,14 @@ async def admin_repo_push(payload: dict = Body(default={}), _=Depends(auth)):
         if st.stdout.strip():
             c_res = _git(["commit", "-m", msg])
             if c_res.returncode != 0:
-                raise HTTPException(500, f"Git commit 失败: {c_res.stderr or c_res.stdout}")
+                err_c = re.sub(r"x-access-token:[^@\s]+@", "x-access-token:***@",
+                               (c_res.stderr or c_res.stdout or "").strip())
+                raise HTTPException(500, f"Git commit 失败: {err_c[:300]}")
             committed = True
         p_res = _git(["push", "origin", "HEAD:main"], timeout=60)
         if p_res.returncode != 0:
-            err = (p_res.stderr or p_res.stdout or "").strip()
+            err = re.sub(r"x-access-token:[^@\s]+@", "x-access-token:***@",
+                         (p_res.stderr or p_res.stdout or "").strip())
             raise HTTPException(500, f"Git push 失败: {err[:300]}")
         _UPDATE_CACHE["ts"] = 0.0
         status = _check_update_sync(force=True)
