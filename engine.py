@@ -249,6 +249,10 @@ class MuseServiceBusyError(MuseGenerationError):
     """
 
 
+class MuseQuotaExhaustedError(MuseGenerationError):
+    """This account's rolling 24h video/media quota is exhausted; cool it down and fail over."""
+
+
 class RefImageSafetyError(MuseGenerationError):
     """A reference image source is forbidden by the configured input policy."""
 
@@ -1592,6 +1596,7 @@ class MuseEngine:
         stable_src, stable_n = "", 0
         last_txt, txt_stable = "", 0
         refusal_last, refusal_stable = "", 0
+        quota_last, quota_stable = "", 0
         seen_stop = False
         previous_state = None
         last_activity = t_start
@@ -1719,7 +1724,7 @@ class MuseEngine:
                     raise MuseGenerationError("提示词没有发出去（%s 仍在输入框里），终止等待并换号重试" % unsent)
 
             if re.search(r"额度不足|积分不足|out of credits|达到上限|token limit", tail, re.I):
-                raise MuseGenerationError("账号额度不足")
+                raise MuseQuotaExhaustedError("账号额度不足")
             # A Stop button is also shown for messages never acknowledged by the gateway.
             if elapsed > 30.0 and cur_cnt == base_agent_cnt and re.search(
                     r"Still sending|Delivery not confirmed|正在发送|未确认送达", tail, re.I):
@@ -1730,7 +1735,8 @@ class MuseEngine:
             # （「等 Muse 通道可用再生成…」/「仅本次改用内置通道生成…」），不点就永远等不到附件。
             # 视频任务里自动点「内置通道」，点了之后继续等真正的视频。
             if (expect == "video" and option_clicks < 3 and cur_cnt > base_agent_cnt
-                    and cur_txt and not has_stop and len(atts) <= base_att_cnt):
+                    and cur_txt and not has_stop and len(atts) <= base_att_cnt
+                    and not self._media_quota_exhausted(cur_txt)):
                 if cur_txt == option_txt:
                     option_stable += 1
                 else:
@@ -1761,6 +1767,19 @@ class MuseEngine:
                 refusal_last, refusal_stable = "", 0
 
             if cur_cnt > base_agent_cnt and cur_txt and not has_stop and len(atts) <= base_att_cnt:
+                # Fast-fail when Muse explicitly says this account's rolling quota is exhausted
+                # (including "额度恢复后自动生成" which would otherwise stall 600s).
+                if self._media_quota_exhausted(cur_txt):
+                    if cur_txt == quota_last:
+                        quota_stable += 1
+                    else:
+                        quota_last, quota_stable = cur_txt, 0
+                    if quota_stable >= 3 and elapsed > 5.0:
+                        clean = self._clean_model_text(cur_txt)
+                        raise MuseQuotaExhaustedError(f"账号视频/媒体额度已耗尽: {clean}")
+                else:
+                    quota_last, quota_stable = "", 0
+
                 # Media-status text can precede a real attachment; do not fail on it.
                 is_media_report = self._media_status_pending(cur_txt)
                 if not is_media_report:
@@ -1770,6 +1789,8 @@ class MuseEngine:
                         last_txt, txt_stable = cur_txt, 0
                     if txt_stable >= 15 and elapsed > 8.0:
                         clean = self._clean_model_text(cur_txt)
+                        if self._media_quota_exhausted(cur_txt):
+                            raise MuseQuotaExhaustedError(f"账号视频/媒体额度已耗尽: {clean}")
                         if self._media_service_busy(cur_txt):
                             raise MuseServiceBusyError(
                                 f"Muse 媒体服务暂时不可用（上游过载/503），本次未生成媒体: {clean}")
@@ -1779,6 +1800,7 @@ class MuseEngine:
                     txt_stable = 0
             else:
                 txt_stable = 0
+                quota_last, quota_stable = "", 0
 
             # Muse accepted the click but never created a thread. Requiring a completed
             # Stop-button lifecycle, an idle page, no messages/attachments and /thread/new
@@ -1876,7 +1898,7 @@ class MuseEngine:
         var t=txt(e);
         if(!t||t.length>160) return false;
         if(!e.getClientRects().length) return false;
-        if(/MuseGate|不接|没接|待生成清单|拒绝|不要用|不用内置/.test(t)) return false;
+        if(/MuseGate|不接|没接|待生成清单|拒绝|不要用|不用内置|额度恢复|耗尽|用完/.test(t)) return false;
         return /内置|built[-\s]?in/i.test(t);
       });
       // 只点最深的命中元素，避免点到包住选项的大容器
@@ -1938,9 +1960,28 @@ class MuseEngine:
         clean = re.sub(r"\s+", " ", text or "").strip()
         return clean[:limit]
 
-    @staticmethod
-    def _media_status_pending(text: str) -> bool:
+    _QUOTA_EXHAUSTED_RE = re.compile(
+        r"(?:滚动\s*24\s*小时[^。！？!?\n]{0,40}(?:已耗尽|耗尽|已用完|用完|用尽|达到上限|上限|已满|不足|限额|耗尽周期|同一额度周期|没法|无法|不能|没能|恢复后)|"
+        r"(?:视频|内置视频|图片|媒体|生成)?(?:通道|额度|配额|限额|积分)[^。！？!?\n]{0,24}(?:已耗尽|已用完|用尽|达到上限|已满|不足|仍在耗尽周期)|"
+        r"额度恢复后(?:再|自动)?(?:生成|交付|重试|处理)|"
+        r"(?:今日|今天|24\s*小时|每日|每天)[^。！？!?\n]{0,18}(?:额度|配额|次数|限额)[^。！？!?\n]{0,14}(?:耗尽|用完|上限|已满|不足)|"
+        r"返回了?限额|仍在耗尽周期|仍在同一额度周期|没有重复探额度|不再重复探额度|"
+        r"(?:rolling\s*24[\s-]*h(?:our)?|daily|24[\s-]*h(?:our)?)\s*(?:video\s*)?(?:quota|limit|allowance|credits?)\s*(?:is\s*)?(?:exhausted|reached|used\s*up|exceeded|depleted)|"
+        r"quota\s*(?:is\s*)?(?:exhausted|exceeded|reached|depleted|used\s*up)|"
+        r"out\s*of\s*(?:credits?|quota)|\blimit\s*reached\b)",
+        re.I,
+    )
+
+    @classmethod
+    def _media_quota_exhausted(cls, text: str) -> bool:
+        clean = cls._clean_model_text(text, limit=2000)
+        return bool(clean and cls._QUOTA_EXHAUSTED_RE.search(clean))
+
+    @classmethod
+    def _media_status_pending(cls, text: str) -> bool:
         """A success claim can precede an attachment; it is never delivery proof."""
+        if cls._media_quota_exhausted(text):
+            return False
         if re.search(
                 r"(?:未|没(?:有)?|无法|不能|未能)[^。！？!?\n]{0,16}(?:生成|制作|提供|完成)|"
                 r"(?:生成|制作|渲染|处理)[^。！？!?\n]{0,12}(?:失败|未成功)|"
