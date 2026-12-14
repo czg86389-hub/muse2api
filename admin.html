@@ -648,7 +648,7 @@
       <span class="live" id="live"><span class="led"></span>自动刷新</span>
       <span class="keybox" id="keyBox">
         <span class="lbl" id="keyLbl">API Key</span>
-        <input id="key" type="password" placeholder="粘贴 m2a_ 开头的密钥" autocomplete="off">
+        <input id="key" type="password" placeholder="粘贴 API Key" autocomplete="off">
         <button class="ghost mini" onclick="saveKey()">保存</button>
       </span>
       <select id="langSel" class="langsel" data-no-i18n onchange="setLang(this.value)" title="Language / 语言">
@@ -740,8 +740,8 @@
       <b>需要先填入 API Key，页面才能读到数据</b><br>
       <span style="color:var(--muted)">
         API Key 是这个服务自己的「访问密码」，用来防止别人白用你的 Muse 账号额度。
-        它<b style="color:var(--text)">不是</b> Muse 的账号密码，是部署时自动生成的一串随机字符（以 <code>m2a_</code> 开头）。<br>
-        把它粘贴到右上角的输入框，点「保存」即可 —— 浏览器会记住，下次不用再输。
+        它<b style="color:var(--text)">不是</b> Muse 的账号密码，是部署时自动生成的一串随机字符。<br>
+        粘贴后自动验证，仅在本页生效。点击「保存」或按回车，下次打开时自动使用。
       </span>
     </div>
   </div>
@@ -1643,7 +1643,7 @@ const I18N_EN = {
   "账号": "Accounts",
   "浏览器": "Browser",
   "自动刷新": "Auto refresh",
-  "粘贴 m2a_ 开头的密钥": "Paste the key starting with m2a_",
+  "粘贴 API Key": "Paste API Key",
   "保存": "Save",
   "检测到 muse2api 官方仓库发布了新版本更新！": "A new muse2api version has been released in the official repository!",
   "新版本": "New version",
@@ -1852,6 +1852,11 @@ const I18N_EN = {
   "一只戴宇航头盔的柴犬，赛博朋克风格，霓虹灯背景": "A Shiba Inu wearing a space helmet, cyberpunk style, neon background",
   "一只橙色小猫在草地上慢慢走动，阳光明媚": "An orange kitten slowly walking on the grass on a sunny day",
   "✓ 已登录": "✓ Logged in",
+  "API Key 无效": "Invalid API Key",
+  "已验证，仅本页有效。点击「保存」可记住密钥": "Verified for this page. Click Save to remember the key.",
+  "密钥无效，请检查粘贴的内容": "Invalid key. Check the pasted value.",
+  "无法验证密钥，请稍后重试": "Unable to verify the key. Please try again.",
+  "本页已登录，浏览器未能保存密钥": "Signed in for this page. Your browser could not save the key.",
   "API Key 必填": "API Key required",
   "已清除 API Key": "API Key cleared",
   "API Key 已保存到本机浏览器，下次打开自动带上": "API Key saved in this browser; it will be used automatically next time",
@@ -2029,7 +2034,7 @@ const I18N_EN = {
 const I18N_EN_HTML = {
   "extension-upgrade-notice": "<b>Important: manually upgrade the extension to 1.0.3</b><br>Updating the service does not update unpacked extensions. Replace files in the original folder and click Reload at <code>chrome://extensions</code> or <code>edge://extensions</code>, separately for each browser profile.<br><a href=\"/admin/extension\">Download extension 1.0.3</a>; upgrade the userscript to 1.1.2.",
   "repo-status-desc": "Comparing your local version with the latest version in the official GitHub repository… (online upgrades keep your <code>.env</code> keys and the <code>data/</code> Account Pool and media data)",
-  "auth-banner": "\n      <b>Enter your API Key first so the page can load data</b><br>\n      <span style=\"color:var(--muted)\">\n        The API Key is this service's own \"access password\". It stops other people from using your Muse account quota.\n        It is <b style=\"color:var(--text)\">not</b> your Muse password. It is a random string generated at deploy time (it starts with <code>m2a_</code>).<br>\n        Paste it into the box at the top right and click \"Save\". Your browser remembers it, so you won't need to enter it again.\n      </span>\n    ",
+  "auth-banner": "\n      <b>Enter your API Key first so the page can load data</b><br>\n      <span style=\"color:var(--muted)\">\n        The API Key is this service's own \"access password\". It stops other people from using your Muse account quota.\n        It is <b style=\"color:var(--text)\">not</b> your Muse password. It is a random string generated at deploy time.<br>\n        Paste to verify and use the key on this page. Click Save or press Enter to remember it in this browser.\n      </span>\n    ",
   "model-names-hint": "\n        Model names: <code>muse-spark</code> (chat/code), <code>muse-image</code> (images), <code>muse-video</code> (videos).\n        See the \"Integration Docs\" tab for full examples.\n      ",
   "add-account-hint": "\n        Copy the <b>muse.ai</b> cookie string from your browser and paste it here. Required cookies:\n        <code>hatch_sess</code>. <code>hatch_vml</code> is an optional workspace token and does not block import.\n        For batch import, put one account per line in the format <code>label | cookie string</code> (label is optional).\n      ",
   "keepalive-hint": "The system runs <b>a dual-layer silent keep-alive every 15 minutes (48h VM lease + One-Tap 30d/90d auto session renewal)</b> and <b>fair multi-account rotation (LRU)</b>. \"Test\" actually opens muse.ai to verify the session.",
@@ -2242,15 +2247,53 @@ function setAuth(ok){
   $('authBanner').classList.toggle('show', !ok);
   $('keyBox').classList.toggle('ok', ok);
   $('keyBox').classList.toggle('miss', !ok);
-  $('keyLbl').textContent = ok ? '✓ 已登录' : 'API Key 必填';
+  $('keyLbl').textContent = ok ? '✓ 已登录' : KEY ? 'API Key 无效' : 'API Key 必填';
 }
 
-function saveKey(){
-  KEY = $('key').value.trim();
-  localStorage.setItem(KEY_STORE, KEY);
-  if (!KEY){ setAuth(false); toast('已清除 API Key', 'warn'); return; }
-  toast('API Key 已保存到本机浏览器，下次打开自动带上', 'ok');
-  authOK = null;                 // 强制重新判定
+let keyAttempt = 0;
+$('key').addEventListener('input', event => {
+  ++keyAttempt; // Ignore pending validation if the user edits the field.
+  if (event.inputType === 'insertFromPaste' && event.target.value.trim()) saveKey(false);
+});
+$('key').addEventListener('keydown', event => {
+  if (event.key === 'Enter' && !event.isComposing) saveKey();
+});
+
+async function saveKey(remember = true){
+  const candidate = $('key').value.trim();
+  const attempt = ++keyAttempt;
+  if (!candidate){
+    KEY = '';
+    localStorage.removeItem(KEY_STORE);
+    authOK = null;
+    setAuth(false);
+    toast('已清除 API Key', 'warn');
+    return;
+  }
+  // Validate before replacing a working key or writing to browser storage.
+  try {
+    const r = await fetch('/admin/status', {headers:{Authorization:'Bearer ' + candidate}});
+    if (attempt !== keyAttempt) return;
+    if (r.status === 401){
+      $('key').value = KEY;
+      return toast('密钥无效，请检查粘贴的内容', 'bad');
+    }
+    if (!r.ok || typeof (await r.json()).browser_running !== 'boolean') throw new Error();
+  } catch (e) {
+    if (attempt === keyAttempt) toast('无法验证密钥，请稍后重试', 'warn');
+    return;
+  }
+  if (attempt !== keyAttempt) return;
+  KEY = candidate;
+  setAuth(true);
+  if (remember){
+    try {
+      localStorage.setItem(KEY_STORE, KEY);
+      toast('API Key 已保存到本机浏览器，下次打开自动带上', 'ok');
+    } catch (e) { toast('本页已登录，浏览器未能保存密钥', 'warn'); }
+  } else {
+    toast('已验证，仅本页有效。点击「保存」可记住密钥', 'ok');
+  }
   refreshAll();
 }
 
@@ -2266,15 +2309,20 @@ function toast(msg, kind){
 async function api(path, opts){
   opts = opts || {};
   opts.headers = Object.assign({'Content-Type':'application/json'}, opts.headers || {});
-  if (KEY) opts.headers['Authorization'] = 'Bearer ' + KEY;
+  const requestKey = KEY;
+  const checksAuth = ['/admin/status', '/admin/accounts', '/admin/apikey'].includes(path);
+  if (requestKey) opts.headers['Authorization'] = 'Bearer ' + requestKey;
   const r = await fetch(path, opts);
   const txt = await r.text();
   let data; try { data = JSON.parse(txt); } catch(e){ data = null; }
+  // Public update checks, proxy errors and responses for previous keys cannot prove login.
+  if (checksAuth && requestKey === KEY){
+    if (r.status === 401) setAuth(false);
+    else if (r.ok && data) setAuth(true);
+  }
   if (r.status === 401){
-    setAuth(false);
     throw new Error('API Key 未填写或填写错误');
   }
-  setAuth(true);
   if (!r.ok) {
     let msg = '';
     if (data) {
@@ -2453,6 +2501,7 @@ async function rotateKey(){
   try{
     const d = await api('/admin/apikey/rotate', {method:'POST'});
     realKey = d.api_key;
+    ++keyAttempt;
     KEY = d.api_key;
     localStorage.setItem(KEY_STORE, KEY);
     $('key').value = KEY;
