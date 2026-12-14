@@ -595,9 +595,9 @@ python3 tools/build_admin.py --check
 
 ## 👥 贡献者致谢 (Contributors)
 
-<p align="left">
+<p align="center">
   <a href="https://github.com/czg86389-hub/muse2api/graphs/contributors">
-    <img src="https://contrib.rocks/image?repo=czg86389-hub/muse2api&max=100&columns=12" alt="MUSE2API Contributors" />
+    <img src="web/contributors.svg" width="100%" alt="MUSE2API All 28 Contributors" />
   </a>
 </p>
 
