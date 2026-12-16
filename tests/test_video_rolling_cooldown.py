@@ -1,0 +1,159 @@
+"""Rolling 24h video quota tracking, cooldown, load-balancing, and automatic failover."""
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import time
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+with tempfile.TemporaryDirectory() as home:
+    os.environ.update(MUSE2API_HOME=home, MUSE2API_PROFILE_ROOT=home,
+                      MUSE2API_KEY="test-only")
+    spec = importlib.util.spec_from_file_location("video_rolling_cooldown_candidate", ROOT / "app.py")
+    app = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = app
+    spec.loader.exec_module(app)
+
+    # 1. Quota reply classification & _media_status_pending guard.
+    is_quota = app.MuseEngine._media_quota_exhausted
+    is_pending = app.MuseEngine._media_status_pending
+    for text in (
+        "这条现在还是生成不了：内置视频通道的滚动 24 小时额度仍在耗尽周期内，我没有重复探额度。",
+        "这条这次没生成出来——是 Muse 内置视频通道的滚动 24 小时额度已经用完了，系统直接返回了限额。",
+        "通道仍返回滚动 24 小时视频额度已耗尽，没有成片文件返回。",
+        "当前视频额度已用完，额度恢复后自动生成并交付这一版。",
+        "Sorry, your rolling 24h video quota is exhausted.",
+        "Daily video limit reached. Please try again later.",
+    ):
+        assert is_quota(text), f"should detect quota exhaustion: {text}"
+        assert not is_pending(text), f"quota reply must not be treated as pending: {text}"
+
+    for text in (
+        "已开始使用内置视频通道生成，预计需要 2 分钟。",
+        "滚动 24 小时视频额度已恢复，视频已生成，等待附件加载。",
+        "视频已生成，规格正好：720x1280 竖屏、时长 6 秒。",
+        "",
+    ):
+        assert not is_quota(text), f"false positive on non-quota text: {text}"
+    print("PASS: rolling 24h quota exhaustion replies are classified cleanly")
+
+    # 2. Load balancing by lowest 24h video count & video-only cooldown isolation.
+    a1 = app.store.add_account({"hatch_sess": "one", "hatch_vml": "one",
+                                "hatch_native_auth_device": "one"}, "one")
+    a2 = app.store.add_account({"hatch_sess": "two", "hatch_vml": "two",
+                                "hatch_native_auth_device": "two"}, "two")
+    a3 = app.store.add_account({"hatch_sess": "three", "hatch_vml": "three",
+                                "hatch_native_auth_device": "three"}, "three")
+
+    now = int(time.time())
+    for a in app.store.accounts:
+        a["ok"] = True
+        if a["id"] == a1["id"]:
+            # 35 videos; oldest was 22.5h ago -> rolls off in ~1.5h.
+            a["video_timestamps"] = [now - int(22.5 * 3600) + i * 60 for i in range(35)]
+            a["last_used"] = now - 600
+        elif a["id"] == a2["id"]:
+            a["video_timestamps"] = [now - 7200, now - 3600, now - 1800]
+            a["last_used"] = now - 500
+        elif a["id"] == a3["id"]:
+            a["video_timestamps"] = [now - 3600]
+            a["last_used"] = now - 10  # Most recently used, yet lowest 24h count.
+
+    picked = app.store.pick_account(kind="video", record_use=False)
+    assert picked["id"] == a3["id"], f"expected lowest-24h-count account {a3['id']}, got {picked['id']}"
+    print("PASS: video scheduler prefers lowest 24h completed video count")
+
+    # 3. Rolling cooldown duration calculation & escalation.
+    until1 = app.store.mark_video_cooldown(a1["id"], "滚动 24 小时视频额度已耗尽", mode="quota")
+    delta1 = until1 - int(time.time())
+    assert 5400 <= delta1 <= 6000, f"expected ~1.5h+5m rolling cooldown, got {delta1}s"
+
+    until2 = app.store.mark_video_cooldown(a1["id"], "仍在耗尽周期内", mode="quota")
+    delta2 = until2 - int(time.time())
+    assert delta2 >= 7100, f"expected >=2h escalated cooldown on streak=2, got {delta2}s"
+
+    # Cooling account is skipped for video, yet still usable for image & chat.
+    assert app.store.pick_account(kind="video", exclude_ids={a2["id"], a3["id"]}, record_use=False) is None
+    img_acc = app.store.pick_account(kind="image", exclude_ids={a2["id"], a3["id"]}, record_use=False)
+    assert img_acc and img_acc["id"] == a1["id"], "video cooldown must not block image generation"
+    chat_acc = app.store.pick_account(kind="chat", exclude_ids={a2["id"], a3["id"]}, record_use=False)
+    assert chat_acc and chat_acc["id"] == a1["id"], "video cooldown must not block chat"
+    print("PASS: rolling cooldown calculation, escalation, and video-only isolation")
+
+    # 4. Timeout cooldown distinguishes fresh accounts (20m) vs high-usage accounts (>=1h).
+    u_short = app.store.mark_video_cooldown(a2["id"], "等待生成超时，未出现新的生成结果", mode="timeout")
+    assert 1100 <= (u_short - int(time.time())) <= 1300, u_short - int(time.time())
+    assert app.store.clear_video_cooldown(a2["id"]) is True
+    assert app.store.clear_video_cooldown(a1["id"]) is True
+    # Reset a1 timestamps to 0 so we can test intra-task failover deterministically.
+    for a in app.store.accounts:
+        a["video_timestamps"] = []
+        a["last_used"] = 0.0
+    a1_ref = app.store.get_account(a1["id"])
+    a2_ref = app.store.get_account(a2["id"])
+    a3_ref = app.store.get_account(a3["id"])
+    a1_ref["last_used"] = 1.0
+    a2_ref["last_used"] = 2.0
+    a3_ref["last_used"] = 3.0
+
+    # 5. Intra-task automatic failover on MuseQuotaExhaustedError.
+    calls = []
+
+    def quota_then_ok(cookies, prompt, **kwargs):
+        sess = cookies["hatch_sess"]
+        calls.append(sess)
+        if sess == "one":
+            raise app.MuseQuotaExhaustedError("账号视频/媒体额度已耗尽: 滚动 24 小时视频额度已用完")
+        return {"filename": f"{sess}.mp4", "size": 42, "kind": "video"}
+
+    with patch.object(app, "_renew_and_persist", side_effect=lambda ident, **_: app.store.get_account(ident)), \
+         patch.object(app.engine, "start"), patch.object(app.engine, "reset_thread"), \
+         patch.object(app.engine, "close_current_page"), \
+         patch.object(app.engine, "generate", side_effect=quota_then_ok):
+        res, used_id = app._run_generation_locked("video prompt", "video", 120,
+                                                  deadline=app.time.monotonic() + 120)
+    assert res["filename"] == "two.mp4" and used_id == a2["id"], (res, used_id)
+    assert calls == ["one", "two"], calls
+    assert app.store.is_video_cooling(app.store.get_account(a1["id"])), "exhausted account must be cooled"
+    assert len(app.store.get_account(a2["id"])["video_timestamps"]) == 1, "winning account must record video timestamp"
+    print("PASS: quota exhaustion cools the exhausted account and fails over within the same task")
+
+    # 6. Fast-fail when ALL enabled accounts are cooling.
+    app.store.mark_video_cooldown(a2["id"], "quota", mode="quota")
+    app.store.mark_video_cooldown(a3["id"], "quota", mode="quota")
+    t0 = time.monotonic()
+    try:
+        app.ACCOUNT_POOL.acquire(kind="video", timeout=10.0)
+    except app.MuseQuotaExhaustedError as exc:
+        assert time.monotonic() - t0 < 1.0, "all-cooling acquire must fail fast"
+        assert "冷却中" in str(exc), str(exc)
+    else:
+        raise AssertionError("all-cooling acquire did not raise MuseQuotaExhaustedError")
+    print("PASS: all-cooling pool fails fast with earliest recovery message")
+
+    # 7. Startup seeding ignores restart-interrupted tasks and restores cooldown from real failures.
+    app.store.clear_video_cooldown(a1["id"])
+    a1_obj = app.store.get_account(a1["id"])
+    a1_obj["video_cooldown_cleared_at"] = 0
+    a1_obj["video_timestamps"] = []
+    app.store.tasks = {
+        "t_ok_1": {"kind": "video", "account": a1["id"], "status": "completed",
+                   "created_at": now - int(22 * 3600), "updated_at": now - int(22 * 3600) + 90},
+        "t_quota": {"kind": "video", "account": a1["id"], "status": "failed",
+                    "created_at": now - 1800, "updated_at": now - 1700,
+                    "error": "模型未生成媒体，仅返回文本: 滚动 24 小时视频额度已耗尽"},
+        "t_restart": {"kind": "video", "account": a1["id"], "status": "failed",
+                      "created_at": now - 60, "updated_at": now - 30,
+                      "error": "服务重启中断了任务，请重新提交"},
+    }
+    app.store.seed_video_history_from_tasks()
+    assert len(a1_obj["video_timestamps"]) == 1, a1_obj["video_timestamps"]
+    assert app.store.is_video_cooling(a1_obj), "restart-interrupted task must not mask prior quota failure"
+    print("PASS: startup seeding ignores restart interruptions and restores rolling cooldown")
+
+print("ALL VIDEO ROLLING COOLDOWN TESTS PASSED!")

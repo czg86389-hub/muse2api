@@ -17,9 +17,10 @@ def load_waiter(path):
     tree = ast.parse(Path(path).read_text(encoding="utf-8"))
     engine = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "MuseEngine")
     names = {"_wait_attachment", "_clean_model_text", "_media_refusal_text", "_media_status_pending",
-             "_media_service_busy", "_click_builtin_option", "_open_video_viewer"}
+             "_media_service_busy", "_media_quota_exhausted", "_click_builtin_option", "_open_video_viewer"}
     methods = [n for n in engine.body if (isinstance(n, ast.FunctionDef) and n.name in names) or (
-        isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id.startswith("_SERVICE_BUSY")
+        isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and (
+            t.id.startswith("_SERVICE_BUSY") or t.id.startswith("_QUOTA_EXHAUSTED"))
                                           for t in n.targets))]
     module = ast.Module(body=[
         ast.ClassDef(name="MuseGenerationError", bases=[ast.Name(id="RuntimeError", ctx=ast.Load())],
@@ -27,6 +28,8 @@ def load_waiter(path):
         ast.ClassDef(name="MuseModelRefusalError", bases=[ast.Name(id="MuseGenerationError", ctx=ast.Load())],
                      keywords=[], body=[ast.Pass()], decorator_list=[]),
         ast.ClassDef(name="MuseServiceBusyError", bases=[ast.Name(id="MuseGenerationError", ctx=ast.Load())],
+                     keywords=[], body=[ast.Pass()], decorator_list=[]),
+        ast.ClassDef(name="MuseQuotaExhaustedError", bases=[ast.Name(id="MuseGenerationError", ctx=ast.Load())],
                      keywords=[], body=[ast.Pass()], decorator_list=[]),
         ast.ClassDef(name="Waiter", bases=[], keywords=[], body=methods, decorator_list=[]),
     ], type_ignores=[])
@@ -107,6 +110,11 @@ def cases(source):
                                                 option_click="仅这条小猫视频允许改用内置通道生成")
     result["builtin_option_absent"] = scenario(source, option_text, ready_at=None, timeout=45)
     result["stop_lifecycle"] = scenario(source, cn, ready_at=30, stop_until=20)
+    quota_reply = "这条现在还是生成不了：内置视频通道的滚动 24 小时额度仍在耗尽周期内，额度恢复后自动生成并交付这一版。"
+    result["quota_exhausted_fast_fail"] = scenario(source, quota_reply, ready_at=None, timeout=45,
+                                                   option_click="额度恢复后自动生成并交付这一版")
+    result["quota_recovered_not_false_positive"] = scenario(
+        source, "滚动 24 小时视频额度已恢复，视频已生成，等待附件加载。", ready_at=20)
     refusal = "视频没生成成功：你这个账号所在的国家/地区目前不支持视频生成。"
     result["explicit_refusal"] = scenario(source, refusal)
     result["claim_then_refusal"] = scenario(source, cn, later_text=(12, refusal))
@@ -150,6 +158,11 @@ def main():
             assert 1 <= item["option_calls"] <= 4, (name, item)
         elif name == "stop_lifecycle":
             assert item["outcome"] == "video" and item["elapsed"] >= 30, (name, item)
+        elif name == "quota_exhausted_fast_fail":
+            assert item["outcome"] == "MuseQuotaExhaustedError" and item["elapsed"] < 15, (name, item)
+            assert item["option_calls"] == 0, (name, item)
+        elif name == "quota_recovered_not_false_positive":
+            assert item["outcome"] == "video" and item["elapsed"] >= 20, (name, item)
         else:
             assert item["outcome"] == "MuseModelRefusalError", (name, item)
             assert item["elapsed"] < 25, (name, item)
