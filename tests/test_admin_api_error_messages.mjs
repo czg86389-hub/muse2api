@@ -26,10 +26,10 @@ const lastBrace = body.lastIndexOf("}");
 assert.notEqual(lastBrace, -1);
 body = body.slice(0, lastBrace + 1);
 
-function makeApi({ status, text }) {
+function makeApi({ status, text }, setAuth = () => {}) {
   const ctx = {
     KEY: "test-key",
-    setAuth: () => {},
+    setAuth,
     fetch: async () => ({ status, ok: status >= 200 && status < 300, text: async () => text }),
   };
   vm.createContext(ctx);
@@ -106,6 +106,30 @@ await run("success response passthrough unchanged", async () => {
   const api = makeApi({ status: 200, text: payload });
   const data = await api("/admin/accounts/1/quota", { method: "POST" });
   assert.strictEqual(JSON.stringify(data), payload);
+});
+
+await run("only authenticated checks can change login state", async () => {
+  const states = [];
+  const respond = (status, text = "{}") => makeApi({ status, text }, ok => states.push(ok));
+  await respond(200)("/admin/update/check?force=true");
+  await assert.rejects(respond(502, cloudflareHtml)("/admin/status"));
+  await assert.rejects(respond(401)("/admin/accounts/1/quota"));
+  assert.deepEqual(states, []);
+  await assert.rejects(respond(401)("/admin/status"));
+  await respond(200)("/admin/accounts");
+  assert.deepEqual(states, [false, true]);
+});
+
+await run("a delayed 401 for a previous key cannot sign out the new key", async () => {
+  const ctx = vm.createContext({
+    KEY: "old",
+    setAuth: () => assert.fail("stale request changed authentication state"),
+    fetch: async () => ({ status: 401, ok: false, text: async () => "{}" }),
+  });
+  const api = vm.runInContext(body + "\napi", ctx);
+  const pending = api("/admin/status");
+  ctx.KEY = "new";
+  await assert.rejects(pending, /API Key/);
 });
 
 console.log("ALL PASS");
