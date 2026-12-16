@@ -13,15 +13,53 @@ function setAuth(ok){
   $('authBanner').classList.toggle('show', !ok);
   $('keyBox').classList.toggle('ok', ok);
   $('keyBox').classList.toggle('miss', !ok);
-  $('keyLbl').textContent = ok ? '✓ 已登录' : 'API Key 必填';
+  $('keyLbl').textContent = ok ? '✓ 已登录' : KEY ? 'API Key 无效' : 'API Key 必填';
 }
 
-function saveKey(){
-  KEY = $('key').value.trim();
-  localStorage.setItem(KEY_STORE, KEY);
-  if (!KEY){ setAuth(false); toast('已清除 API Key', 'warn'); return; }
-  toast('API Key 已保存到本机浏览器，下次打开自动带上', 'ok');
-  authOK = null;                 // 强制重新判定
+let keyAttempt = 0;
+$('key').addEventListener('input', event => {
+  ++keyAttempt; // Ignore pending validation if the user edits the field.
+  if (event.inputType === 'insertFromPaste' && event.target.value.trim()) saveKey(false);
+});
+$('key').addEventListener('keydown', event => {
+  if (event.key === 'Enter' && !event.isComposing) saveKey();
+});
+
+async function saveKey(remember = true){
+  const candidate = $('key').value.trim();
+  const attempt = ++keyAttempt;
+  if (!candidate){
+    KEY = '';
+    localStorage.removeItem(KEY_STORE);
+    authOK = null;
+    setAuth(false);
+    toast('已清除 API Key', 'warn');
+    return;
+  }
+  // Validate before replacing a working key or writing to browser storage.
+  try {
+    const r = await fetch('/admin/status', {headers:{Authorization:'Bearer ' + candidate}});
+    if (attempt !== keyAttempt) return;
+    if (r.status === 401){
+      $('key').value = KEY;
+      return toast('密钥无效，请检查粘贴的内容', 'bad');
+    }
+    if (!r.ok || typeof (await r.json()).browser_running !== 'boolean') throw new Error();
+  } catch (e) {
+    if (attempt === keyAttempt) toast('无法验证密钥，请稍后重试', 'warn');
+    return;
+  }
+  if (attempt !== keyAttempt) return;
+  KEY = candidate;
+  setAuth(true);
+  if (remember){
+    try {
+      localStorage.setItem(KEY_STORE, KEY);
+      toast('API Key 已保存到本机浏览器，下次打开自动带上', 'ok');
+    } catch (e) { toast('本页已登录，浏览器未能保存密钥', 'warn'); }
+  } else {
+    toast('已验证，仅本页有效。点击「保存」可记住密钥', 'ok');
+  }
   refreshAll();
 }
 
@@ -37,15 +75,20 @@ function toast(msg, kind){
 async function api(path, opts){
   opts = opts || {};
   opts.headers = Object.assign({'Content-Type':'application/json'}, opts.headers || {});
-  if (KEY) opts.headers['Authorization'] = 'Bearer ' + KEY;
+  const requestKey = KEY;
+  const checksAuth = ['/admin/status', '/admin/accounts', '/admin/apikey'].includes(path);
+  if (requestKey) opts.headers['Authorization'] = 'Bearer ' + requestKey;
   const r = await fetch(path, opts);
   const txt = await r.text();
   let data; try { data = JSON.parse(txt); } catch(e){ data = null; }
+  // Public update checks, proxy errors and responses for previous keys cannot prove login.
+  if (checksAuth && requestKey === KEY){
+    if (r.status === 401) setAuth(false);
+    else if (r.ok && data) setAuth(true);
+  }
   if (r.status === 401){
-    setAuth(false);
     throw new Error('API Key 未填写或填写错误');
   }
-  setAuth(true);
   if (!r.ok) {
     let msg = '';
     if (data) {
@@ -224,6 +267,7 @@ async function rotateKey(){
   try{
     const d = await api('/admin/apikey/rotate', {method:'POST'});
     realKey = d.api_key;
+    ++keyAttempt;
     KEY = d.api_key;
     localStorage.setItem(KEY_STORE, KEY);
     $('key').value = KEY;

@@ -1,15 +1,15 @@
 {
-  "version": "1.6.15",
-  "updated_at": "2026-12-13",
+  "version": "1.6.16",
+  "updated_at": "2026-12-16",
   "repo": "https://github.com/czg86389-hub/muse2api",
   "highlights": [
-    "1.6.15：修复视频懒加载取片与内置通道拦截（#81/#82/#86/#79）+ 双层静默保活 One-Tap 30d/90d 自动免密续签。适配 muse.ai 12 月视频封面懒加载改版（自动点开查看器提取真实 <video> 流）与内置通道确认提示，修复中文首帧回复误判；打通原生 One-Tap 免密续签协议，在 hatch_sess(<15天)/device(<15天)/one_tap(<30天) 临期或 401 时按账号独立代理自动续满 30 天登录态与 90 天免密令牌。",
-    "多模态对话与稳定性增强：/v1/chat/completions 与 /v1/responses 支持 image_url / input_image 真实看图上传（#22/#77）；修复助手后台检索超过 5 秒提前断流（#61/#85）及弱网单次导航卡住干等超时（#84）；新增 Windows 10/11 裸机一键控制脚本（#59）；修复 CDP __Host- Cookie 注入、伪造 7 天有效期回写、真实 min(hatch_vml, hatch_sess) 寿命徽标与 Store RLock/写盘节流。",
-    "只需更新服务，浏览器扩展保持 1.0.3、油猴脚本保持 1.1.2 无需升级（旧版扩展用户仍须在每个浏览器配置中手动加载升级至 1.0.3）。"
+    "1.6.16：滚动 24h 视频额度追踪、自动冷却与任务内无缝换号（#89）+ 管理台鉴权与镜像版本提示优化（#87/#88）。精准识别 muse.ai 滚动 24 小时视频额度耗尽回复（约 5~10 秒快速失败），按最早出片时间动态计算账号级视频冷却窗口并在同一任务内无缝切换可用账号继续出片（对话与生图不受影响），视频调度优先分配 24h 出片最少的空闲账号，管理台支持查看冷却倒计时、24h 视频条数及手动解除冷却。",
+    "管理台体验修复（#87/#88）：修复只读更新检查误触发「已登录」状态及粘贴新 API Key 前未先校验有效性的问题，支持回车保存且兼容任意格式自定义密钥；镜像托管部署（MUSE2API_MANAGED_DEPLOYMENT=1）在同版本不同提交时不再反复弹出升级横幅。",
+    "只需更新服务，浏览器扩展保持 1.0.3、油猴脚本保持 1.1.2 无需升级。"
   ],
   "highlights_en": [
-    "1.6.15: lazy-loaded video viewer extraction & built-in channel auto-pick (#81/#82/#86/#79) + native One-Tap 30d/90d silent session renewal. Adapts to muse.ai's poster-only video cards (extracting real <video> streams from the viewer dialog) and built-in channel prompts; fixes Chinese first-frame status replies; proactively and reactively (on HTTP 401) renews hatch_sess (+30d) and __Host-hatch_one_tap (+90d) over each account's isolated proxy.",
-    "Multimodal chat & reliability: /v1/chat/completions and /v1/responses now upload image_url / input_image inputs (#22/#77); fixes premature 5s stream cutoff during multi-stage assistant retrieval (#61/#85) and adds two-stage Page.navigate retry on stalled loads (#84); adds Windows 10/11 bare-metal control scripts (#59); fixes CDP __Host- cookie injection, min(hatch_vml, hatch_sess) expiry badges, Store RLock safety, and progress disk-write throttling.",
-    "Update the service only; browser extension 1.0.3 and userscript 1.1.2 are unchanged (older installs must still manually reload 1.0.3 in every browser profile)."
+    "1.6.16: rolling 24h video quota tracking, smart auto-cooldown & intra-task account failover (#89) + admin auth & managed deployment notice fixes (#87/#88). Fast-fails on Muse rolling 24h video quota replies (~5-10s), places only the exhausted account's video channel on smart cooldown while seamlessly failing over within the same task, balances video jobs by lowest 24h video count, and adds cooldown badges & manual clear controls in the admin UI.",
+    "Admin UI fixes (#87/#88): isolates login badge state from public update checks, validates pasted API keys via /admin/status before overwriting, supports Enter-to-save and custom key formats, and suppresses false upgrade banners on same-version commit drift in managed container deployments.",
+    "Update the service only; browser extension 1.0.3 and userscript 1.1.2 are unchanged."
   ]
 }

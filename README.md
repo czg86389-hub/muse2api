@@ -38,6 +38,14 @@ Upload one product photo and get talking-head sales videos, story-style ad short
 ---
 
 
+## v1.6.16 升级事项
+
+- **滚动 24h 视频额度追踪、自动冷却与任务内无缝换号（#89）**：识别 `muse.ai` 滚动 24 小时视频额度耗尽提示并在 5~10 秒内快速失败（不再傻等 600 秒或误点预约生成）；基于最早出片时间戳智能计算账号视频冷却时长（30 分钟～6 小时阶梯递增，仅限制视频通道，不影响生图与对话），并在同一视频任务内自动换号继续生成；视频选号优先挑选 24h 出片数最少的健康账号，管理台支持查看 `⏳ 冷却` 倒计时、`24h视频` 计数及手动「解除视频冷却」。
+- **管理台登录态校验与镜像同版本提示修复（#87、#88）**：修复公开接口 `/admin/update/check` 返回 200 导致顶栏误报「✓ 已登录」的问题；粘贴保存 API Key 时先通过 `/admin/status` 验真再覆盖，支持回车保存与任意自定义前缀密钥；容器托管部署（`MUSE2API_MANAGED_DEPLOYMENT=1`）在本地与远端版本号一致、仅提交哈希不同时显示「同版本，提交不同」，不再反复弹出升级提醒。**只需更新服务，浏览器扩展（1.0.3）与油猴脚本（1.1.2）无需升级。**
+
+Rolling 24h video quota fast-fail, video-only smart cooldown, lowest-24h-usage scheduling, and intra-task account failover (#89), plus admin API key verification & managed deployment commit-drift notice fixes (#87, #88). Update the service only; extension (`1.0.3`) and userscript (`1.1.2`) are unchanged.
+
+
 ## v1.6.15 升级事项
 
 - **修复视频生成超时与内置通道确认拦截（#81、#82、#86、#79）**：适配 `muse.ai` 2026-12 聊天视频懒加载封面卡片改版（`data-hatch-video-wrapper`），自动打开媒体查看器提取真实 `<video>` 视频流并可靠关闭弹窗；提示词预授权且自动点击「改用内置通道」选项；修复「已按你上传的那张图作为第一帧生成」中文回复在附件延迟挂载前被误判为纯文字拒答的问题。
@@ -597,7 +605,7 @@ python3 tools/build_admin.py --check
 
 <p align="center">
   <a href="https://github.com/czg86389-hub/muse2api/graphs/contributors">
-    <img src="web/contributors.svg" width="100%" alt="MUSE2API All 28 Contributors" />
+    <img src="web/contributors.svg" width="100%" alt="MUSE2API All 30 Contributors" />
   </a>
 </p>
 
@@ -627,6 +635,8 @@ python3 tools/build_admin.py --check
 - <img src="https://avatars.githubusercontent.com/u/62228193?s=48&v=4" width="20" height="20" align="absmiddle" alt="@falser101" /> **[@falser101](https://github.com/falser101)** (PR [#86](https://github.com/czg86389-hub/muse2api/pull/86))、**[@EvanYan1024](https://github.com/EvanYan1024)** (PR [#80](https://github.com/czg86389-hub/muse2api/pull/80))、**[@hhui0001](https://github.com/hhui0001)** (PR [#83](https://github.com/czg86389-hub/muse2api/pull/83)) —— 适配 muse.ai 视频懒加载封面卡片查看器取流、弹窗可靠关闭与内置视频通道自动确认点击
 - <img src="https://avatars.githubusercontent.com/u/18278604?s=48&v=4" width="20" height="20" align="absmiddle" alt="@joslynSmall" /> **[@joslynSmall](https://github.com/joslynSmall)** (Issue [#84](https://github.com/czg86389-hub/muse2api/issues/84)) —— 定位并提供 `ensure_page` 弱网单次导航卡住时的两阶段自动重导航方案
 - <img src="https://avatars.githubusercontent.com/u/3941038?s=48&v=4" width="20" height="20" align="absmiddle" alt="@breakplus" /> **[@breakplus](https://github.com/breakplus)** (Issue [#85](https://github.com/czg86389-hub/muse2api/issues/85)) —— 定位并提供助手后台检索/多阶段输出在 5 秒停顿后提前截断 `chat_stream` 的修复方案
+- <img src="https://avatars.githubusercontent.com/u/65352820?s=48&v=4" width="20" height="20" align="absmiddle" alt="@p369349074" /> **[@p369349074](https://github.com/p369349074)** (PR [#87](https://github.com/czg86389-hub/muse2api/pull/87), [#88](https://github.com/czg86389-hub/muse2api/pull/88)) —— 修复镜像托管部署同版本提交差异误报升级、公开更新检查误置登录态及粘贴 API Key 验真交互问题
+- <img src="https://avatars.githubusercontent.com/u/191546630?s=48&v=4" width="20" height="20" align="absmiddle" alt="@laolaoshiren" /> **[@laolaoshiren](https://github.com/laolaoshiren)** (PR [#89](https://github.com/czg86389-hub/muse2api/pull/89)) —— 贡献滚动 24h 视频额度耗尽检测、账号级动态冷却、24h 视频均衡选号与任务内无缝换号机制
 
 欢迎大家提交 PR 与 Issue，共同把项目打磨得更强更好用！
 

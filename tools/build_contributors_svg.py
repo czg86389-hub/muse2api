@@ -40,6 +40,8 @@ CONTRIBUTORS = [
     ("hhui0001", 202594486),
     ("joslynSmall", 18278604),
     ("breakplus", 3941038),
+    ("p369349074", 65352820),
+    ("laolaoshiren", 191546630),
 ]
 
 

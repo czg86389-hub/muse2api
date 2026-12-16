@@ -17,6 +17,8 @@ function dismissUpdateBanner(){
     localStorage.setItem('muse2api_dismissed_sha', _dismissedSha);
   }
   $('updateBanner').classList.remove('show');
+  $('btnRepoTop').classList.remove('updpill-alert');
+  if (_lastRepoStatus?.local_version) $('repoTopTxt').textContent = 'v' + _lastRepoStatus.local_version;
 }
 
 async function loadRepoStatus(force){
@@ -36,19 +38,25 @@ async function loadRepoStatus(force){
     const lVer = 'v' + (s.local_version || '1.5.0');
     const rVer = 'v' + (s.remote_version || s.local_version || '1.5.0');
 
-    const state = LANG === 'en'
-      ? (s.has_update ? 'Update available' : s.up_to_date === true ? 'Up to date' : 'Version status unconfirmed')
-      : (s.has_update ? '有更新' : s.up_to_date === true ? '已是最新' : '版本状态待确认');
-    badge.className = 'badge ' + (s.has_update ? 'warn' : s.up_to_date === true ? 'ok' : 'mute');
+    // Managed images may intentionally pin an earlier commit of the same release.
+    const sameRelease = s.managed_deployment && s.has_update && !s.check_error &&
+      s.local_sha && s.remote_sha && s.local_version && s.local_version === s.remote_version;
+    const notify = s.has_update && !sameRelease && s.remote_sha !== _dismissedSha;
+    const state = sameRelease
+      ? (LANG === 'en' ? 'Same version, different commit' : '同版本，提交不同')
+      : LANG === 'en'
+        ? (s.has_update ? 'Update available' : s.up_to_date === true ? 'Up to date' : 'Version status unconfirmed')
+        : (s.has_update ? '有更新' : s.up_to_date === true ? '已是最新' : '版本状态待确认');
+    badge.className = 'badge ' + (notify ? 'warn' : s.up_to_date === true ? 'ok' : 'mute');
     badge.textContent = `${state} · ${lVer} (${s.local_sha || 'unknown'})`;
-    topBtn.classList.toggle('updpill-alert', !!s.has_update);
-    topBtn.innerHTML = `📦 <span id="repoTopTxt">${esc(lVer)} · ${esc(state)}</span>`;
+    topBtn.classList.toggle('updpill-alert', !!notify);
+    topBtn.innerHTML = `📦 <span id="repoTopTxt">${esc(lVer)}${s.has_update && !notify ? '' : ' · ' + esc(state)}</span>`;
     const bannerHighlights = LANG === 'en' ? (s.highlights_en || s.highlights) : s.highlights;
     $('updBannerVer').textContent = rVer + ' (' + (s.remote_sha || 'unknown') + ')';
     $('updBannerMsg').textContent = s.managed_deployment
       ? (LANG === 'en' ? 'Rebuild and switch the configured image to update.' : '请从配置的仓库分支重建并切换镜像。')
       : ((bannerHighlights || [])[0] || s.remote_msg || state);
-    banner.classList.toggle('show', !!s.has_update && !!s.remote_sha && s.remote_sha !== _dismissedSha);
+    banner.classList.toggle('show', !!notify && !!s.remote_sha);
     desc.innerHTML = `${LANG === 'en' ? 'Installed version: ' : '当前已部署版本：'}<code>${esc(lVer)}</code>（Commit: <code>${esc(s.local_sha || '—')}</code>） · ` +
       `${LANG === 'en' ? 'Update source: ' : '更新来源：'}<a href="${esc(s.repo_url)}" target="_blank">${esc(s.repo_url)}</a> / <code>${esc(s.repo_ref || 'main')}</code><br>` +
       `${LANG === 'en' ? 'Remote version: ' : '远端版本：'}<code>${esc(s.remote_version || '未知')}</code>（Commit: <code>${esc(s.remote_sha || '—')}</code>）` +
@@ -71,7 +79,7 @@ async function loadRepoStatus(force){
         ).join('') + `</div></div>`;
     }
     if (box) box.innerHTML = html || '<span style="color:var(--muted)">暂无提交记录</span>';
-    if (force) toast(state, s.up_to_date === true ? 'ok' : 'warn');
+    if (force) toast(state, sameRelease ? '' : s.up_to_date === true ? 'ok' : 'warn');
   }catch(e){
     if ($('repoBadge')) { $('repoBadge').className = 'badge mute'; $('repoBadge').textContent = '待鉴权'; }
   }
