@@ -29,8 +29,10 @@ class Handler(BaseHTTPRequestHandler):
   elif path=='/admin/accounts':data={'accounts':accounts,'stats':{'total':8,'healthy':8}};kind='application/json'
   elif path=='/admin/apikey':data={'api_key':'fixture-only'};kind='application/json'
   elif path in ['/admin/update/check','/admin/repo/status']:
-   known=server_state['mode']=='update'
+   known=server_state['mode']!='unknown'
    data={'repo_url':'https://github.com/czg86389-hub/muse2api','repo_ref':'main','local_version':'1.6.10','remote_version':VERSION if known else '', 'local_sha':'aaaaaaa','remote_sha':'bbbbbbb' if known else '', 'up_to_date':False if known else None,'has_update':known,'check_error':'' if known else 'fixture remote unavailable','managed_deployment':False,'highlights':['fixture update'],'highlights_en':['fixture update'],'recent_commits':[]};kind='application/json'
+   if server_state['mode']=='managed-commit':
+    data.update(managed_deployment=True,remote_version=data['local_version'])
   elif path=='/admin/media':
    data={'count':2,'media':[{'name':name,'kind':'video','url':'/v1/media/'+name,'thumbnail_url':'/v1/media/'+name+'/thumbnail','bytes':4000,'mtime':now}for name in ['clip-one.mp4','clip-two.mp4']]};kind='application/json'
   elif path=='/admin/tasks':
@@ -112,6 +114,11 @@ with tempfile.TemporaryDirectory(prefix='muse-layout-',dir=Path.home()) as home:
    text=page.js("document.querySelector('#tab-tasks tbody').innerText")
    check('Fixture-0' in text,lang+': task account is not visible')
    for word in (['Queue','Generate','Total']if lang=='en'else['排队','生成','总计']):check(word in text,lang+': task duration missing '+word)
+   server_state['mode']='managed-commit'
+   page.js("loadRepoStatus(true)",await_promise=True)
+   check(not page.js("$('updateBanner').classList.contains('show')"),lang+': same release shows an update banner')
+   check(not page.js("$('btnRepoTop').classList.contains('updpill-alert')"),lang+': same release highlights update button')
+   check('bbbbbbb' in page.js("$('repoStatusDesc').textContent"),lang+': remote commit is hidden')
    server_state['mode']='unknown'
    page.js("loadRepoStatus(true)",await_promise=True)
    badge=page.js("$('repoBadge').textContent")
