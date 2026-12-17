@@ -1977,9 +1977,43 @@ class MuseEngine:
         clean = cls._clean_model_text(text, limit=2000)
         return bool(clean and cls._QUOTA_EXHAUSTED_RE.search(clean))
 
+    # Muse can answer a video request in two assistant bubbles: a first status
+    # bubble ("已按…生成启动…完成后交付" / "按 brief 生成：…") and the result with
+    # the video card in a later bubble. The first bubble is not a refusal.
+    _MEDIA_PROGRESS_RE = re.compile(
+        r"(?:已|已经|正在|开始|启动|提交|排队|按|按照|根据)[^。！？!?\n]{0,48}(?:生成|制作|渲染|创作)|"
+        r"(?:生成|渲染|制作)[^。！？!?\n]{0,12}(?:启动|开始|已提交|排队|进行中|执行中)|"
+        r"(?:生成|渲染|制作)(?:完成|好|结束)?(?:后|之后)[^。！？!?\n]{0,30}"
+        r"(?:交付|发给你|发你|核验|返回|提供|发送)|"
+        r"(?:完成后|稍后|随后|稍等|待会)[^。！？!?\n]{0,24}(?:交付|发给你|发你|核验|提供|发送)|"
+        r"\b(?:start(?:ed|ing)?|began|beginning|currently)\b[^.\n]{0,40}"
+        r"\b(?:generat(?:e|ing|ion)|render(?:ing|ed)?|creat(?:e|ing|ion))\b|"
+        r"\b(?:generation|render|creation)\b[^.\n]{0,30}"
+        r"\b(?:started|begun|underway|in\s+progress|running|queued)\b|"
+        r"\b(?:will|i['’]?ll|we['’]?ll)\b[^.\n]{0,40}"
+        r"\b(?:deliver|send|share|verify|provide)\b[^.\n]{0,60}\b(?:once|when|after)\b|"
+        r"\b(?:once|when|after)\b[^.\n]{0,40}\b(?:done|complete|completed|finished|ready)\b"
+        r"[^.\n]{0,40}\b(?:deliver|send|share|verify|provide)\b",
+        re.I,
+    )
+    _MEDIA_PROGRESS_BLOCK_RE = re.compile(
+        r"配额|额度|限额|积分|上限|不支持|不允许|拒绝|抱歉|违规|政策|安全|地区|国家|"
+        r"无法|不能|未能|"
+        r"quota|credits?\b|limit\s+reached|not\s+allowed|\bpolicy\b|refus\w*|"
+        r"\bregion\b|\bcountry\b|\bsorry\b|\bunable\b|\bcannot\b|\bfailed\b|[？?]",
+        re.I,
+    )
+
+    @classmethod
+    def _media_progress_pending(cls, text: str) -> bool:
+        clean = cls._clean_model_text(text, limit=2000)
+        if not clean or cls._MEDIA_PROGRESS_BLOCK_RE.search(clean):
+            return False
+        return bool(cls._MEDIA_PROGRESS_RE.search(clean))
+
     @classmethod
     def _media_status_pending(cls, text: str) -> bool:
-        """A success claim can precede an attachment; it is never delivery proof."""
+        """A success claim or start-status note can precede an attachment; neither is delivery proof."""
         if cls._media_quota_exhausted(text):
             return False
         if re.search(
@@ -1994,7 +2028,7 @@ class MuseEngine:
                 r"\b(?:video|image|render|upload)\b[^.\n]{0,32}\bfailed\b",
                 text, re.I):
             return False
-        return bool(re.search(
+        return cls._media_progress_pending(text) or bool(re.search(
             r"\.(?:webp|png|jpe?g|mp4|webm)|imagine_media|deliverable|"
             r"generated\s+.*image|verified\s+generated|artifact|"
             r"(?:^|[。.!！\n])\s*我?已经?按照?[^，,。.!！？?；;\n]{1,48}(?:作为|用作)"

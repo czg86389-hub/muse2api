@@ -1,0 +1,101 @@
+"""A video answer can span two assistant bubbles: status text first, video card later."""
+import importlib.util
+import json
+import sys
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+spec = importlib.util.spec_from_file_location("muse_engine_status_bubble", ROOT / "engine.py")
+engine_module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(engine_module)
+
+pending = engine_module.MuseEngine._media_status_pending
+for text in (
+        "已按纯文本全新生成启动：16:9 横屏、严格 5 秒、720p，不使用任何参考图片。"
+        "生成完成后我会核验尺寸和时长，再把成品文件发给你。",
+        "按 brief 纯文本全新生成：16:9 横屏、严格 5 秒、720p，不参考任何历史图片。",
+        "按纯文本、16:9、严格 5 秒、720p 生成，不参考任何历史图片。",
+        "Started generating your video; I will verify and deliver it once complete.",
+        "Generation is underway — I'll share the clip when it's ready.",
+):
+    assert pending(text), text
+for text in (
+        "视频生成失败：内容违反使用政策。",
+        "视频没生成成功：你这个账号所在的国家/地区目前不支持视频生成。",
+        "账号视频额度已用完，今日无法生成视频。",
+        "要我按 16:9、严格 5 秒生成吗？",
+        "好的，请问你想要什么风格？",
+):
+    assert not pending(text), text
+print("PASS: status/progress bubbles stay pending; refusals and questions do not")
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 0.0
+
+    def time(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+def run_wait(text, timeout=300, video_at=None):
+    clock = FakeClock()
+    video_att = {"tid": "hatch-chat-attachment-presentation-video",
+                 "src": "https://muse.example/poster.webp",
+                 "vSrc": "https://muse.example/result.mp4",
+                 "hasVideo": True, "w": 1280, "h": 720}
+    calls = {"js": 0}
+
+    def js(script):
+        if "var cands=" in script:  # _BUILTIN_OPTION_JS
+            return ""
+        state = {"cnt": 1, "txt": text, "stop": False, "tail": "", "path": "/thread/new"}
+        if video_at is not None and clock.now >= video_at:
+            state["cnt"] = 2
+            state["txt"] = "视频已生成，成品文件在下方。"
+        calls["js"] += 1
+        return json.dumps(state)
+
+    engine = engine_module.MuseEngine(SimpleNamespace(profile_dir=tempfile.gettempdir()))
+    engine.page = SimpleNamespace(js=js)
+    engine.attachments = lambda: [video_att] if (
+        video_at is not None and clock.now >= video_at) else []
+    engine._scroll_bottom = lambda: None
+    with patch.object(engine_module, "time", clock):
+        try:
+            result = engine._wait_attachment("", timeout, "video")
+        except Exception as exc:  # noqa: BLE001
+            return clock.now, None, exc
+        return clock.now, result, None
+
+
+elapsed, result, exc = run_wait(
+    "已按纯文本全新生成启动：16:9 横屏、严格 5 秒、720p，不使用任何参考图片。"
+    "生成完成后我会核验尺寸和时长，再把成品文件发给你。", video_at=80.0)
+assert exc is None, exc
+assert result and result["vSrc"] == "https://muse.example/result.mp4", result
+assert elapsed >= 80.0, elapsed
+print("PASS: status bubble does not fail early; video in second bubble is returned")
+
+elapsed, result, exc = run_wait(
+    "按 brief 纯文本全新生成：16:9 横屏、严格 5 秒、720p，不参考任何历史图片。",
+    video_at=120.0)
+assert exc is None and result and elapsed >= 120.0, (elapsed, result, exc)
+print("PASS: brief-echo bubble also waits for the later video card")
+
+elapsed, result, exc = run_wait("视频生成失败：内容违反使用政策。")
+assert isinstance(exc, engine_module.MuseModelRefusalError), (elapsed, result, exc)
+assert elapsed < 30.0, elapsed
+print("PASS: genuine text-only refusal still fails fast")
+
+elapsed, result, exc = run_wait("账号视频额度已用完，今日无法生成视频。")
+assert isinstance(exc, engine_module.MuseQuotaExhaustedError), (elapsed, result, exc)
+assert elapsed < 30.0, elapsed
+print("PASS: quota-exhausted reply still fails fast")
