@@ -38,6 +38,15 @@ Upload one product photo and get talking-head sales videos, story-style ad short
 ---
 
 
+## v1.6.17 升级事项
+
+- **适配 Muse Video 2 / Muse Image 2（Meta 2026-12-16 发布）**：Muse 网页已经换成新一代模型，视频单段 **4–30 秒**（实测 20 秒、30 秒原样出片，720P / 24fps / 原生音画同步），网关时长范围同步放开到 4–30 秒（超出自动收紧到边界）；`/v1/models` 新增官方模型名 `muse-video-2.0` / `muse-image-2.0`（另有 `muse-video-2` / `muse-image-2` 别名），与 `muse-video` / `muse-image` 走同一条网页通道（网页由助手自动路由，没有可切换的旧模型）。
+- **视频六种画幅**：`21:9` / `16:9` / `4:3` / `1:1` / `3:4` / `9:16` 都会写进生成指令。以前只认 `9:16` 与 `16:9`，传 `1:1` 等比例会出横屏；`size` 传 `1280x720` 这类像素尺寸时按最接近的比例处理。
+- **官方素材写法与视频编辑模式**：提示词可直接用 `@Image1` / `@Video1` / `@Audio1` 指代附件（按类型、按上传顺序编号；旧写法 `[图1]` / `[视频1]` 继续可用，附件对照同时列出两种写法）。`/v1/videos` 新增 `video_mode`：`edit` 按要求修改参考视频、**不续拍**（参考视频自动排到第一个附件，解决换人 / 换装后「不认原视频」）；`extend` 接着参考视频结尾往下拍。**只需更新服务，浏览器扩展（1.0.3）与油猴脚本（1.1.2）无需升级。**
+
+Muse Video 2 / Muse Image 2 support: 4–30 s video durations, official model ids `muse-video-2.0` / `muse-image-2.0`, all six aspect ratios (`21:9` … `9:16`) passed to the prompt, `@Image1` / `@Video1` / `@Audio1` reference tags, and a new `video_mode` (`edit` / `extend`) for `/v1/videos`. Update the service only; extension (`1.0.3`) and userscript (`1.1.2`) are unchanged.
+
+
 ## v1.6.16 升级事项
 
 - **滚动 24h 视频额度追踪、自动冷却与任务内无缝换号（#89）**：识别 `muse.ai` 滚动 24 小时视频额度耗尽提示并在 5~10 秒内快速失败（不再傻等 600 秒或误点预约生成）；基于最早出片时间戳智能计算账号视频冷却时长（30 分钟～6 小时阶梯递增，仅限制视频通道，不影响生图与对话），并在同一视频任务内自动换号继续生成；视频选号优先挑选 24h 出片数最少的健康账号，管理台支持查看 `⏳ 冷却` 倒计时、`24h视频` 计数及手动「解除视频冷却」。
@@ -87,7 +96,8 @@ Extension 1.0.3 requires a manual reload in every browser profile. Update checks
   - 支持 `url` 直链或 `b64_json` 两种返回格式，内置纯文本拒答秒级快速检测，杜绝队列死锁。
   - 图生图仅返回本次新生成的媒体：排除上传预览与历史附件，下载绑定选中的结果；参考图上传或提示词发送未确认时明确报错，不再静默返回原图。
 - 🎬 **文生视频 / 图生视频（Videos）**
-  - 原生对接 Muse 顶配视频生成模型，可传递 5 秒 / 6 秒 / 8 秒 / 10 秒的时长请求（实际成片时长以 Muse 上游输出为准）及 `9:16` 竖屏 / `16:9` 横屏视频生成。
+  - 原生对接 Muse Video 2（Meta 2026-12-16 发布）：单段 **4–30 秒**、720P / 24fps、原生音画同步，支持 `21:9` / `16:9` / `4:3` / `1:1` / `3:4` / `9:16` 六种画幅；模型名 `muse-video` 或官方名 `muse-video-2.0` 均可。
+  - 支持视频编辑（`video_mode: "edit"`，改参考视频不续拍）与续拍（`video_mode: "extend"`）；提示词可用官方写法 `@Image1` / `@Video1` / `@Audio1` 指代附件。
   - 支持上传单张首帧参考图，或通过 `images` 数组上传多张内容与风格参考图；多图模式以第一张作为主要起始画面。
   - 异步任务架构（`/v1/videos` 创建任务 + `/v1/videos/{task_id}` 状态轮询）。
   - 内置媒体资源服务 `/v1/media/{filename}`，自动持久化存储生成的 MP4 / WebP 资源。
@@ -469,19 +479,23 @@ curl -X POST "http://localhost:18610/v1/images/edits" \
     -H "Content-Type: application/json" \
     -d '{
       "prompt": "金色的枫叶在微风中轻盈飘落，阳光穿透树梢",
-      "duration": 5,
-      "size": "16:9"
+      "duration": 20,
+      "aspect_ratio": "16:9"
     }'
   ```
   返回任务 ID：`{"id": "task_xyz789", "status": "queued"}`
 
-  多图参考视频在同一个请求中使用有序的 `images` 数组；这里支持的是多张图片作为视频参考，不支持上传视频文件作为参考：
+  - `duration`：4–30 秒（Muse Video 2 单段上限 30 秒，超出自动收紧到边界；官方建议约 10 秒质量最好，13–29 秒一条出比拆段效果好）。
+  - `aspect_ratio`（或 `size`）：`21:9` / `16:9` / `4:3` / `1:1` / `3:4` / `9:16`，`1280x720` 这类像素尺寸按最接近的比例处理。
+  - `model`：`muse-video` 或 `muse-video-2.0`（同一条网页通道）。
+
+  多图参考视频在同一个请求中使用有序的 `images` 数组（参考视频 / 音频见下方「参考素材」一节）；提示词里可以用 `@Image1`、`@Image2` 指代第几张图：
   ```bash
   curl -X POST "http://localhost:18610/v1/videos" \
     -H "Authorization: Bearer m2a_your_secret_key" \
     -H "Content-Type: application/json" \
     -d '{
-      "prompt": "让第一张图的主体在第二张图的场景与配色中运动",
+      "prompt": "@Image1 的主体在 @Image2 的场景与配色中运动",
       "images": [
         {"url": "https://example.com/start.png"},
         {"url": "https://example.com/style.png"}
@@ -537,6 +551,19 @@ curl -X POST "http://localhost:18610/v1/images/edits" \
 - 类型取 Data URL / 响应头 / multipart 声明的 MIME；声明为空或 `application/octet-stream` 时按文件头识别。
 - `/v1/images/edits` 的 multipart 可重复提交 `image`、`video`、`audio`、`file` 字段。
 - 视频任务若第一个素材是图片，以它作为主要起始画面；成品绝不会是本次上传的素材本身（按内容哈希排除）。
+- 提示词可用官方写法 `@Image1` / `@Video1` / `@Audio1`（按类型、按上传顺序编号），旧写法 `[图1]` / `[视频1]` / `[音频1]` 同样可用。
+- `/v1/videos` 的 `video_mode`：`edit` = 按要求修改参考视频、不续拍（参考视频自动排到第一个附件）；`extend` = 接着参考视频结尾往下拍；不填时按提示词理解。
+
+```bash
+curl -X POST "http://localhost:18610/v1/videos"   -H "Authorization: Bearer m2a_your_secret_key"   -H "Content-Type: application/json"   -d '{
+    "prompt": "把 @Video1 里跳舞的女人换成 @Image1 里的男孩，动作和场景不变",
+    "videos": [{"url": "https://example.com/dance.mp4"}],
+    "images": [{"url": "https://example.com/boy.jpg"}],
+    "video_mode": "edit",
+    "duration": 5,
+    "aspect_ratio": "9:16"
+  }'
+```
 
 ```bash
 curl -X POST "http://localhost:18610/v1/videos"   -H "Authorization: Bearer m2a_your_secret_key"   -H "Content-Type: application/json"   -d '{

@@ -354,6 +354,12 @@ MODELS = [
      "description": "Muse Image —— 文生图 / 图像编辑（网页免费额度）"},
     {"id": "muse-video", "object": "model", "owned_by": "muse",
      "description": "Muse Video —— 文生视频 / 图生视频（网页免费额度）"},
+    # Meta 2026-12-16 发布的新一代模型（官方 API 名）。网页按 agent 自动路由，
+    # 这两个名字与 muse-image / muse-video 走同一条网页通道，方便按官方模型名配置的客户端直接用。
+    {"id": "muse-image-2.0", "object": "model", "owned_by": "muse",
+     "description": "Muse Image 2 —— 文生图 / 多图参考编辑，文字渲染更好（网页自动路由，等同 muse-image）"},
+    {"id": "muse-video-2.0", "object": "model", "owned_by": "muse",
+     "description": "Muse Video 2 —— 4–30 秒、6 种画幅、原生音画同步，支持视频编辑 / 续拍（网页自动路由，等同 muse-video）"},
 ]
 
 # 下游（Codex / Cline / 各种客户端）习惯按 OpenAI、Anthropic 的名字传模型，
@@ -382,8 +388,10 @@ MODEL_ALIASES = {
     # ---- 生图 → muse-image ----
     "muse-img": "muse-image", "dall-e": "muse-image", "dall-e-3": "muse-image",
     "gpt-image-1": "muse-image", "flux": "muse-image", "midjourney": "muse-image",
+    "muse-image-2": "muse-image", "muse-image-2.0": "muse-image", "muse-image2": "muse-image",
     # ---- 生视频 → muse-video ----
     "muse-vid": "muse-video", "muse-videos": "muse-video",
+    "muse-video-2": "muse-video", "muse-video-2.0": "muse-video", "muse-video2": "muse-video",
     "sora": "muse-video", "sora-2": "muse-video", "veo": "muse-video",
     "veo-3": "muse-video", "kling": "muse-video", "runway": "muse-video",
 }
@@ -612,6 +620,8 @@ class VideoRequest(BaseModel):
     prompt: str
     model: str = "muse-video"
     duration: int | None = None
+    # edit：按要求修改参考视频（不续拍）；extend：接着参考视频结尾往下拍；不填按描述自动判断
+    video_mode: str | None = None
     size: str | None = None
     aspect_ratio: str | None = None
     resolution: str | None = None
@@ -814,7 +824,9 @@ def _describe_kinds(kinds: list[str]) -> str:
 # 工作台提示词用 [图N] / [视频N] / [音频N] 指代素材，按同类顺序编号（与上传顺序一致）。
 # muse 不认识这些标记，所以把「标记 -> 第几个附件」写进提示词。
 _KIND_TOKENS = {"image": "图", "video": "视频", "audio": "音频", "document": "文档"}
-_REFERENCE_TOKEN = re.compile(r"\[(?:图|视频|音频|文档)\d+\]")
+# Muse Video 2 / Image 2 官方写法：@Image1 / @Video1 / @Audio1（按类型、按上传顺序编号）
+_KIND_TAGS = {"image": "Image", "video": "Video", "audio": "Audio"}
+_REFERENCE_TOKEN = re.compile(r"\[(?:图|视频|音频|文档)\d+\]|@(?:Image|Video|Audio)\d+", re.I)
 
 
 def _reference_legend(kinds: list[str]) -> str:
@@ -822,7 +834,9 @@ def _reference_legend(kinds: list[str]) -> str:
     parts = []
     for index, kind in enumerate(kinds, 1):
         seen[kind] += 1
-        parts.append(f"[{_KIND_TOKENS[kind]}{seen[kind]}] 是第 {index} 个附件（{_KIND_LABELS[kind][1]}）")
+        tag = _KIND_TAGS.get(kind)
+        label = f"[{_KIND_TOKENS[kind]}{seen[kind]}]" + (f" / @{tag}{seen[kind]}" if tag else "")
+        parts.append(f"{label} 是第 {index} 个附件（{_KIND_LABELS[kind][1]}）")
     return "附件对照：" + "，".join(parts)
 
 def build_image_prompt(r: ImageRequest, kinds: list[str] | None = None) -> str:
@@ -1096,11 +1110,76 @@ def parse_tool_calls(text: str) -> tuple[list[dict] | None, str]:
     return None, text
 
 
+# Muse Video 2：单段 4–30 秒，6 种画幅（官方 2026-12-16）
+VIDEO_MIN_SECONDS, VIDEO_MAX_SECONDS = 4, 30
+VIDEO_RATIOS = {"21:9": 21 / 9, "16:9": 16 / 9, "4:3": 4 / 3, "1:1": 1.0, "3:4": 3 / 4, "9:16": 9 / 16}
+_RATIO_WORDS = {
+    "9:16": ("9:16", "9/16", "portrait", "vertical", "竖屏"),
+    "16:9": ("16:9", "16/9", "landscape", "horizontal", "横屏"),
+    "21:9": ("21:9", "21/9", "ultrawide", "ultra-wide", "cinema", "超宽"),
+    "1:1": ("1:1", "1/1", "square", "正方形", "方形"),
+    "4:3": ("4:3", "4/3"),
+    "3:4": ("3:4", "3/4"),
+}
+# 9:16 / 16:9 的写法沿用旧版（已长期验证），其余 4 种是 v1.6.17 新增
+VIDEO_RATIO_TEXT = {
+    "21:9": ("21:9超宽银幕横屏", "21:9 ultra-wide cinematic landscape video，宽高比约 2.33:1，严禁生成竖屏"),
+    "4:3": ("4:3横向", "4:3 landscape video，宽略大于高，严禁生成竖屏或 16:9 宽屏"),
+    "1:1": ("1:1正方形", "1:1 square video，宽高完全相等，严禁生成横屏或竖屏"),
+    "3:4": ("3:4竖向", "3:4 portrait video，高略大于宽，严禁生成横屏或 9:16 全屏竖版"),
+}
+
+
+def video_ratio(aspect_ratio: str | None, size: str | None) -> str | None:
+    """把 aspect_ratio / size 归到 Muse Video 2 支持的 6 种画幅；WxH 尺寸按最接近的比例；认不出返回 None。"""
+    for text in ((aspect_ratio or "").strip().lower(), (size or "").strip().lower()):
+        if not text:
+            continue
+        for ratio in ("21:9", "16:9", "9:16", "4:3", "3:4", "1:1"):
+            if any(word in text for word in _RATIO_WORDS[ratio]):
+                return ratio
+        m = re.match(r"^(\d+(?:\.\d+)?)\s*[x×*:/]\s*(\d+(?:\.\d+)?)$", text)
+        if m and float(m.group(2)) > 0:
+            value = float(m.group(1)) / float(m.group(2))
+            return min(VIDEO_RATIOS, key=lambda k: abs(VIDEO_RATIOS[k] - value))
+    return None
+
+
+def video_seconds(duration: int | None) -> int:
+    """时长收紧到 Muse Video 2 的 4–30 秒（不填默认 6 秒）。"""
+    try:
+        value = int(duration) if duration else 6
+    except (TypeError, ValueError):
+        value = 6
+    return max(VIDEO_MIN_SECONDS, min(VIDEO_MAX_SECONDS, value))
+
+
+def video_mode_instruction(mode: str | None, kinds: list[str]) -> str:
+    """有参考视频时说明它的用途。官方指南：编辑要写明 Edit @Video1, do not continue it，否则常被当成续拍。"""
+    if "video" not in kinds:
+        return ""
+    m = (mode or "").strip().lower()
+    if m in ("edit", "restyle", "编辑"):
+        return ("这是视频编辑任务：直接编辑 @Video1（[视频1]），不要接着它往下拍（Edit @Video1, do not continue it）；"
+                "按下面的要求修改，场景、动作、镜头运动和节奏跟随 @Video1")
+    if m in ("extend", "continue", "续拍", "延长"):
+        return ("这是视频续拍任务：接着 @Video1（[视频1]）的最后一帧无缝往下拍（Continue seamlessly from the end of @Video1），"
+                "人物、服装、场景、光线和声音保持一致，不要重复 @Video1 已有的内容")
+    return ""
+
+
+def videos_first(refs: list[str], kinds: list[str]) -> tuple[list[str], list[str]]:
+    """编辑模式把参考视频排到最前面：muse.ai 会把第一个附件当作底片 / 起始画面。"""
+    order = sorted(range(len(refs)), key=lambda i: 0 if kinds[i] == "video" else 1)
+    return [refs[i] for i in order], [kinds[i] for i in order]
+
+
 def build_video_prompt(r: VideoRequest, kinds: list[str] | None = None) -> str:
     user_prompt = r.prompt.strip()
     ar = (r.aspect_ratio or "").strip().lower()
     sz = (r.size or "").strip().lower()
-    dur = r.duration or 6
+    dur = video_seconds(r.duration)
+    ratio = video_ratio(r.aspect_ratio, r.size)
     refs = _video_references(r)
     has_ref = bool(refs)
     kinds = kinds or ["image"] * len(refs)
@@ -1123,16 +1202,25 @@ def build_video_prompt(r: VideoRequest, kinds: list[str] | None = None) -> str:
             "基于我本次上传的参考图片附件作为第一帧参考图（严禁使用历史图片或任何其他图像，"
             "必须严格以我当前刚刚上传并附带在此处的这张图片为起始帧）")
 
+    mode_note = video_mode_instruction(r.video_mode, kinds)
+    if mode_note:
+        reference_instruction = f"{reference_instruction}；{mode_note}"
     gen_word = "图生视频" if all(k == "image" for k in kinds) else "视频"
-    is_vertical = any(k in ar or k in sz for k in ("9:16", "9/16", "portrait", "竖屏", "720x1280", "1080x1920"))
+    is_vertical = ratio == "9:16"
 
     parts = []
-    if is_vertical:
+    if ratio in VIDEO_RATIO_TEXT:
+        zh, en = VIDEO_RATIO_TEXT[ratio]
+        if has_ref:
+            parts.append(f"{reference_instruction}：生成一个严格{zh}{gen_word}（{en}，时长严格为 {dur} 秒）：{user_prompt}")
+        else:
+            parts.append(f"全新文生视频创作（纯文本全新生成，严禁参考任何历史图片或上下文）：生成一个严格{zh}视频（{en}，时长严格为 {dur} 秒）：{user_prompt}")
+    elif is_vertical:
         if has_ref:
             parts.append(f"{reference_instruction}：生成一个严格9:16竖屏手机满屏的动态{gen_word}（9:16 vertical portrait video，720x1280，高大于宽的手机全屏竖版画面，严禁生成横屏或黑边，时长严格为 {dur} 秒）：{user_prompt}")
         else:
             parts.append(f"全新文生视频创作（纯文本全新生成，严禁参考任何历史图片或上下文）：生成一个严格9:16竖屏手机满屏视频（9:16 vertical portrait video，720x1280，高大于宽的手机全屏竖版画面，严禁生成横屏或带有左右黑边，保持垂直构图，时长严格为 {dur} 秒）：{user_prompt}")
-    elif any(k in ar or k in sz for k in ("16:9", "16/9", "landscape", "横屏", "1280x720", "1920x1080")):
+    elif ratio == "16:9":
         if has_ref:
             parts.append(f"{reference_instruction}：生成一个16:9宽屏横屏{gen_word}（16:9 widescreen landscape video，时长严格为 {dur} 秒）：{user_prompt}")
         else:
@@ -1812,8 +1900,11 @@ async def images_edits(request: Request, _=Depends(auth)):
 async def create_video(req: VideoRequest, _=Depends(auth)):
     ref_images = await asyncio.to_thread(
         _prepare_reference_images, _video_references(req))
+    kinds = _reference_kinds(ref_images)
+    if (req.video_mode or "").strip().lower() in ("edit", "restyle", "编辑"):
+        ref_images, kinds = videos_first(ref_images, kinds)
 
-    prompt = build_video_prompt(req, _reference_kinds(ref_images))
+    prompt = build_video_prompt(req, kinds)
     timeout = req.timeout or CFG.video_timeout
     task = store.create_task("video", req.prompt)
     store.update_task(task["id"], api_prompt=prompt, queue_elapsed=0.0)
