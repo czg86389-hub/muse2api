@@ -1962,13 +1962,13 @@ class MuseEngine:
         return clean[:limit]
 
     _QUOTA_EXHAUSTED_RE = re.compile(
-        r"(?:滚动\s*24\s*小时[^。！？!?\n]{0,40}(?:已耗尽|耗尽|已用完|用完|用尽|达到上限|上限|已满|不足|限额|耗尽周期|同一额度周期|没法|无法|不能|没能|恢复后)|"
-        r"(?:视频|内置视频|图片|媒体|生成)?(?:通道|额度|配额|限额|积分)[^。！？!?\n]{0,24}(?:已耗尽|已用完|用尽|达到上限|已满|不足|仍在耗尽周期)|"
+        r"(?:滚动\s*(?:24\s*小时|7\s*天)[^。！？!?\n]{0,40}(?:已耗尽|耗尽|已用完|用完|用尽|已达(?:到)?[^。！？!?\n]{0,16}上限|达到上限|达上限|上限|已满|不足|限额|耗尽周期|同一额度周期|没法|无法|不能|没能|恢复后)|"
+        r"(?:视频|内置视频|图片|媒体|生成)?(?:通道|额度|配额|限额|积分)[^。！？!?\n]{0,24}(?:已耗尽|已用完|用尽|已达(?:到)?[^。！？!?\n]{0,16}上限|达到上限|达上限|已满|不足|仍在耗尽周期)|"
         r"额度恢复后(?:再|自动)?(?:生成|交付|重试|处理)|"
-        r"(?:今日|今天|24\s*小时|每日|每天)[^。！？!?\n]{0,18}(?:额度|配额|次数|限额)[^。！？!?\n]{0,14}(?:耗尽|用完|上限|已满|不足)|"
+        r"(?:今日|今天|24\s*小时|每日|每天|过去\s*7\s*天|最近\s*7\s*天|近\s*7\s*天|7\s*天|本周|每周|一周)[^。！？!?\n]{0,20}(?:视频|图片|媒体|生成)?(?:额度|配额|次数|限额|limit)[^。！？!?\n]{0,16}(?:耗尽|用完|已达|达到|上限|已满|不足|reached|exhausted|exceeded)|"
         r"返回了?限额|仍在耗尽周期|仍在同一额度周期|没有重复探额度|不再重复探额度|"
-        r"(?:rolling\s*24[\s-]*h(?:our)?|daily|24[\s-]*h(?:our)?)\s*(?:video\s*)?(?:quota|limit|allowance|credits?)\s*(?:is\s*)?(?:exhausted|reached|used\s*up|exceeded|depleted)|"
-        r"quota\s*(?:is\s*)?(?:exhausted|exceeded|reached|depleted|used\s*up)|"
+        r"(?:rolling\s*(?:24[\s-]*h(?:our)?|7[\s-]*days?)|past\s*7\s*days?|last\s*7\s*days?|daily|weekly|24[\s-]*h(?:our)?|7[\s-]*days?)\s*(?:video\s*)?(?:quota|limit|allowance|credits?)\s*(?:is\s*|has\s*been\s*)?(?:exhausted|reached|used\s*up|exceeded|depleted)|"
+        r"(?:quota|limit|allowance|credits?)\s*(?:for\s+(?:the\s+)?(?:past|last|rolling)\s*(?:24[\s-]*h(?:ours?)?|7\s*days?)\s*)?(?:is\s*|has\s*been\s*)?(?:exhausted|exceeded|reached|depleted|used\s*up)|"
         r"out\s*of\s*(?:credits?|quota)|\blimit\s*reached\b)",
         re.I,
     )

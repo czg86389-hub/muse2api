@@ -241,10 +241,20 @@ class AccountPoolManager:
                 if not account_id and kind == "video" and not self.store.has_non_cooling_video_account(extra):
                     earliest = self.store.earliest_video_cooldown(extra)
                     if earliest and earliest > int(time.time()):
-                        mins = max(1, int((earliest - time.time()) / 60))
-                        wake = time.strftime("%H:%M", time.localtime(earliest))
+                        now_s = int(time.time())
+                        left = max(60, earliest - now_s)
+                        wake = self.store.format_cooldown_wake(earliest, now_s)
+                        if left >= 86400:
+                            days = round(left / 86400, 1)
+                            span = f"约 {days} 天后"
+                        elif left >= 3600:
+                            hrs = round(left / 3600, 1)
+                            span = f"约 {hrs} 小时后"
+                        else:
+                            mins = max(1, int(left / 60))
+                            span = f"约 {mins} 分钟后"
                         raise MuseQuotaExhaustedError(
-                            f"当前可用账号的 24 小时视频额度均在冷却中，最早约 {mins} 分钟后（{wake}）自动恢复"
+                            f"当前可用账号的视频额度均在冷却中，最早{span}（{wake}）自动恢复"
                         )
                     raise MuseQuotaExhaustedError("暂无未冷却的可用视频账号，请稍后再试或导入新账号")
 
@@ -1611,8 +1621,10 @@ def _record_generation_failure(cur_acc: dict, exc: Exception, kind: str = "video
     if isinstance(exc, MuseQuotaExhaustedError):
         if kind == "video":
             until = store.mark_video_cooldown(cur_acc["id"], str(exc), mode="quota")
-            log.warning("【额度冷却】账号 %s 触发 24h 视频额度上限，已自动冷却至 %s",
-                        cur_acc["id"], time.strftime("%H:%M", time.localtime(until)))
+            wake_str = store.format_cooldown_wake(until)
+            kind_label = "7天" if store.is_weekly_video_quota_reason(str(exc)) else "24h"
+            log.warning("【额度冷却】账号 %s 触发 %s 视频额度上限，已自动冷却至 %s",
+                        cur_acc["id"], kind_label, wake_str)
         else:
             store.mark(cur_acc["id"], True, f"额度受限: {str(exc)[:180]}")
         try:
@@ -1898,6 +1910,20 @@ async def images_edits(request: Request, _=Depends(auth)):
 @app.post("/v1/videos")
 @app.post("/v1/videos/generations")
 async def create_video(req: VideoRequest, _=Depends(auth)):
+    live_video_accounts = [
+        a for a in store.accounts
+        if a.get("enabled", True) and a.get("cookies") and a.get("ok") is not False
+    ]
+    if live_video_accounts and not store.has_non_cooling_video_account():
+        earliest = store.earliest_video_cooldown()
+        now_s = int(time.time())
+        if earliest and earliest > now_s:
+            wake = store.format_cooldown_wake(earliest, now_s)
+            detail = f"无可用渠道：当前可用账号的视频额度均在冷却中，最早于 {wake} 自动恢复"
+        else:
+            detail = "无可用渠道：暂无未冷却的可用视频账号，请稍后再试或导入新账号"
+        raise HTTPException(503, detail=detail)
+
     ref_images = await asyncio.to_thread(
         _prepare_reference_images, _video_references(req))
     kinds = _reference_kinds(ref_images)
