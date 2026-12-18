@@ -21,6 +21,8 @@ for text in (
         "按纯文本、16:9、严格 5 秒、720p 生成，不参考任何历史图片。",
         "Started generating your video; I will verify and deliver it once complete.",
         "Generation is underway — I'll share the clip when it's ready.",
+        "成品保存在\n。",
+        "The video has been saved to your downloads.",
 ):
     assert pending(text), text
 for text in (
@@ -29,6 +31,7 @@ for text in (
         "账号视频额度已用完，今日无法生成视频。",
         "要我按 16:9、严格 5 秒生成吗？",
         "好的，请问你想要什么风格？",
+        "成品无法保存在指定位置。",
 ):
     assert not pending(text), text
 print("PASS: status/progress bubbles stay pending; refusals and questions do not")
@@ -45,13 +48,15 @@ class FakeClock:
         self.now += seconds
 
 
-def run_wait(text, timeout=300, video_at=None):
+def run_wait(text, timeout=300, video_at=None, placeholder_at=None):
     clock = FakeClock()
     video_att = {"tid": "hatch-chat-attachment-presentation-video",
                  "src": "https://muse.example/poster.webp",
                  "vSrc": "https://muse.example/result.mp4",
                  "hasVideo": True, "w": 1280, "h": 720}
-    calls = {"js": 0}
+    placeholder_att = {"tid": "hatch-chat-attachment-presentation-video",
+                       "src": "", "vSrc": "", "hasVideo": False, "w": 0, "h": 0,
+                       "videoWrapper": True, "videoReady": "false"}
 
     def js(script):
         if "var cands=" in script:  # _BUILTIN_OPTION_JS
@@ -60,13 +65,18 @@ def run_wait(text, timeout=300, video_at=None):
         if video_at is not None and clock.now >= video_at:
             state["cnt"] = 2
             state["txt"] = "视频已生成，成品文件在下方。"
-        calls["js"] += 1
         return json.dumps(state)
+
+    def attachments():
+        if video_at is not None and clock.now >= video_at:
+            return [video_att]
+        if placeholder_at is not None and clock.now >= placeholder_at:
+            return [placeholder_att]
+        return []
 
     engine = engine_module.MuseEngine(SimpleNamespace(profile_dir=tempfile.gettempdir()))
     engine.page = SimpleNamespace(js=js)
-    engine.attachments = lambda: [video_att] if (
-        video_at is not None and clock.now >= video_at) else []
+    engine.attachments = attachments
     engine._scroll_bottom = lambda: None
     with patch.object(engine_module, "time", clock):
         try:
@@ -99,3 +109,14 @@ elapsed, result, exc = run_wait("账号视频额度已用完，今日无法生�
 assert isinstance(exc, engine_module.MuseQuotaExhaustedError), (elapsed, result, exc)
 assert elapsed < 30.0, elapsed
 print("PASS: quota-exhausted reply still fails fast")
+
+elapsed, result, exc = run_wait("成品保存在\n。", video_at=100.0, placeholder_at=30.0)
+assert exc is None and result and result["vSrc"] == "https://muse.example/result.mp4", (
+    elapsed, result, exc)
+assert elapsed >= 100.0, elapsed
+print("PASS: save-location bubble plus placeholder card waits for the real video")
+
+elapsed, result, exc = run_wait("成品保存在\n。", timeout=60.0, placeholder_at=5.0)
+assert exc is None and result is None and elapsed >= 60.0, (elapsed, result, exc)
+print("PASS: placeholder video card suppresses early text-only refusal")
+
