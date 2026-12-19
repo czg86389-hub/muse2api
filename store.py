@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 import threading
 import time
@@ -238,11 +239,33 @@ class Store:
             return len(self.accounts) != n
 
     VIDEO_WINDOW_SEC = 86400
+    VIDEO_WEEKLY_COOLDOWN_SEC = 7 * 86400  # 命中过去/最近 7 天视频额度上限时冷却 7 天
     VIDEO_QUOTA_MIN_COOLDOWN = 1800      # 至少冷却 30 分钟
-    VIDEO_QUOTA_MAX_COOLDOWN = 6 * 3600  # 单次最长冷却 6 小时后自动复探
+    VIDEO_QUOTA_MAX_COOLDOWN = 6 * 3600  # 普通 24h 额度单次最长冷却 6 小时后自动复探
     VIDEO_QUOTA_BUFFER_SEC = 300         # 超过 24h 最旧记录再多留 5 分钟缓冲
     VIDEO_TIMEOUT_SHORT_COOLDOWN = 1200  # 新号偶发超时冷却 20 分钟
     VIDEO_TIMEOUT_HIGH_USAGE = 25        # 24h 已跑 >=25 条再超时视为大概率额度满
+
+    _WEEKLY_QUOTA_RE = re.compile(
+        r"(?:过去|最近|近|滚动)?\s*7\s*天|一周|本周|每周|"
+        r"(?:past|last|rolling)\s*7\s*days?|\b7[\s-]*days?\b|\bweekly\b",
+        re.I,
+    )
+    _QUOTA_TEXT_RE = re.compile(
+        r"额度已达|达(?:到)?[^。！？!?\n]{0,16}上限|额度[^。！？!?\n]{0,12}(?:耗尽|用完|用尽|上限|已满|不足)|"
+        r"限额|耗尽|用完|limit\s*(?:reached|已用完|用完)|quota\s*(?:exhausted|exceeded|reached)",
+        re.I,
+    )
+
+    @classmethod
+    def is_weekly_video_quota_reason(cls, reason: str) -> bool:
+        return bool(reason and cls._WEEKLY_QUOTA_RE.search(reason))
+
+    @staticmethod
+    def format_cooldown_wake(until: int, now: int | None = None) -> str:
+        cur = int(now if now is not None else time.time())
+        fmt = "%m-%d %H:%M" if (until - cur) >= 20 * 3600 else "%H:%M"
+        return time.strftime(fmt, time.localtime(until))
 
     @classmethod
     def _prune_video_ts(cls, acc: dict, now: float | None = None) -> list[int]:
@@ -307,7 +330,12 @@ class Store:
                 a["video_timestamps"] = vts
                 rolling_wake = (min(vts) + self.VIDEO_WINDOW_SEC + self.VIDEO_QUOTA_BUFFER_SEC) if vts else 0
 
-                if mode == "quota":
+                is_weekly = (mode == "quota" and self.is_weekly_video_quota_reason(reason))
+                if is_weekly:
+                    streak = int(a.get("video_quota_streak") or 0) + 1
+                    a["video_quota_streak"] = streak
+                    until = now + self.VIDEO_WEEKLY_COOLDOWN_SEC
+                elif mode == "quota":
                     streak = int(a.get("video_quota_streak") or 0) + 1
                     a["video_quota_streak"] = streak
                     esc = (3600, 7200, 14400, 21600)[min(streak - 1, 3)]
@@ -330,8 +358,8 @@ class Store:
 
                 a["video_cooldown_until"] = int(until)
                 a["video_cooldown_reason"] = (reason or "")[:200]
-                wake_str = time.strftime("%H:%M", time.localtime(until))
-                tag = "额度冷却" if mode == "quota" else "超时冷却"
+                wake_str = self.format_cooldown_wake(int(until), now)
+                tag = "7天额度冷却" if is_weekly else ("额度冷却" if mode == "quota" else "超时冷却")
                 a["ok"] = True
                 a["note"] = f"⏳ 视频{tag}至 {wake_str}（24h已出 {len(vts)} 条）: {(reason or '')[:140]}"
                 a["checked_at"] = now
@@ -363,7 +391,10 @@ class Store:
         with _LOCK:
             now = int(time.time())
             cutoff = now - self.VIDEO_WINDOW_SEC
-            by_acc_ok: dict[str, list[int]] = {}
+            # 每条已完成任务同时记录 (created_at, completed_at)：
+            # 1) 回填时统一使用 completed_at（与 record_video_success 写入的完成时刻一致），避免重启双计；
+            # 2) 自动清洗旧版本把同一任务的 created_at 也误写入 video_timestamps 造成的 2x 重复计数。
+            by_acc_ok_pairs: dict[str, list[tuple[int, int]]] = {}
             by_acc_latest: dict[str, dict] = {}
             tasks_iter = self.tasks.values() if isinstance(self.tasks, dict) else (self.tasks or [])
             for t in tasks_iter:
@@ -372,41 +403,62 @@ class Store:
                 aid = t.get("account")
                 if not aid:
                     continue
-                ts = int(t.get("created_at") or 0)
+                created_ts = int(t.get("created_at") or 0)
+                done_ts = int(t.get("updated_at") or created_ts or 0)
                 st = t.get("status")
-                if st == "completed" and ts > cutoff:
-                    by_acc_ok.setdefault(aid, []).append(ts)
+                if st == "completed" and done_ts > cutoff:
+                    by_acc_ok_pairs.setdefault(aid, []).append((created_ts, done_ts))
                 if st not in ("completed", "failed"):
                     continue
                 err_s = str(t.get("error") or "")
                 if st == "failed" and any(ign in err_s for ign in ("服务重启中断", "已取消", "另一路并行生成已先出片")):
                     continue
                 prev = by_acc_latest.get(aid)
-                if prev is None or ts > int(prev.get("created_at") or 0):
+                prev_ts = int(prev.get("updated_at") or prev.get("created_at") or 0) if prev else 0
+                if prev is None or done_ts > prev_ts:
                     by_acc_latest[aid] = t
 
             changed = False
             for a in self.accounts:
                 aid = a["id"]
                 existing = self._prune_video_ts(a, now)
-                merged = list(existing)
-                for ts in sorted(by_acc_ok.get(aid, [])):
-                    if not any(abs(ts - x) <= 5 for x in merged):
-                        merged.append(ts)
+                pairs = by_acc_ok_pairs.get(aid, [])
+                # 若 existing 里残留了同一条已完成任务的 created_at（且与 completed_at 相差 >5s），先清洗掉
+                dup_starts = [s for (s, d) in pairs if s > 0 and abs(d - s) > 5]
+                merged = [
+                    x for x in existing
+                    if not (any(abs(x - s) <= 5 for s in dup_starts)
+                            and not any(abs(x - d) <= 5 for (_, d) in pairs))
+                ]
+                for (_, done_ts) in sorted(pairs, key=lambda p: p[1]):
+                    if not any(abs(done_ts - x) <= 5 for x in merged):
+                        merged.append(done_ts)
                 merged.sort()
                 if merged != (a.get("video_timestamps") or []):
                     a["video_timestamps"] = merged
                     changed = True
 
+                cleared_at = int(a.get("video_cooldown_cleared_at") or 0)
+                cur_until = int(a.get("video_cooldown_until") or 0)
+
                 latest = by_acc_latest.get(aid)
                 if latest and latest.get("status") == "failed":
                     fts = int(latest.get("updated_at") or latest.get("created_at") or 0)
-                    cleared_at = int(a.get("video_cooldown_cleared_at") or 0)
-                    cur_until = int(a.get("video_cooldown_until") or 0)
                     err_txt = str(latest.get("error") or "")
-                    if now - fts <= 6 * 3600 and fts > cleared_at and cur_until <= now:
-                        is_quota = any(k in err_txt for k in ("额度", "耗尽", "用完", "限额", "quota", "limit reached"))
-                        is_hi_timeout = ("等待生成超时" in err_txt and len(merged) >= self.VIDEO_TIMEOUT_HIGH_USAGE)
+                    is_quota = bool(self._QUOTA_TEXT_RE.search(err_txt)) and "已恢复" not in err_txt
+                    is_weekly = is_quota and self.is_weekly_video_quota_reason(err_txt)
+                    is_hi_timeout = ("等待生成超时" in err_txt and len(merged) >= self.VIDEO_TIMEOUT_HIGH_USAGE)
+                    if is_weekly and now - fts <= self.VIDEO_WEEKLY_COOLDOWN_SEC and fts > cleared_at:
+                        until = fts + self.VIDEO_WEEKLY_COOLDOWN_SEC
+                        if until > now and cur_until < until - 60:
+                            a["video_cooldown_until"] = int(until)
+                            a["video_cooldown_reason"] = err_txt[:200]
+                            a["video_quota_streak"] = max(1, int(a.get("video_quota_streak") or 0))
+                            wake_str = self.format_cooldown_wake(int(until), now)
+                            a["note"] = f"⏳ 视频7天额度冷却至 {wake_str}（24h已出 {len(merged)} 条）: {err_txt[:130]}"
+                            cur_until = int(until)
+                            changed = True
+                    elif now - fts <= 6 * 3600 and fts > cleared_at and cur_until <= now:
                         if is_quota or is_hi_timeout:
                             rolling_wake = (min(merged) + self.VIDEO_WINDOW_SEC + self.VIDEO_QUOTA_BUFFER_SEC) if merged else 0
                             until = max(now + self.VIDEO_QUOTA_MIN_COOLDOWN,
@@ -415,9 +467,28 @@ class Store:
                                 a["video_cooldown_until"] = int(until)
                                 a["video_cooldown_reason"] = err_txt[:200]
                                 a["video_quota_streak"] = max(1, int(a.get("video_quota_streak") or 0))
-                                wake_str = time.strftime("%H:%M", time.localtime(until))
+                                wake_str = self.format_cooldown_wake(int(until), now)
                                 a["note"] = f"⏳ 视频额度冷却至 {wake_str}（24h已出 {len(merged)} 条）: {err_txt[:130]}"
+                                cur_until = int(until)
                                 changed = True
+
+                # 若账号自身已记录 7 天限额冷却原因（例如任务内换号成功未落入 tasks.json 失败项），
+                # 且旧版本只给了 <=6h 冷却，则升级补足至 7 天。
+                saved_reason = str(a.get("video_cooldown_reason") or "")
+                checked_at = int(a.get("checked_at") or 0)
+                if (saved_reason and self.is_weekly_video_quota_reason(saved_reason)
+                        and self._QUOTA_TEXT_RE.search(saved_reason)
+                        and checked_at > cleared_at and now - checked_at <= self.VIDEO_WEEKLY_COOLDOWN_SEC):
+                    # 若在 checked_at 之后有成功视频，说明额度已恢复，不重复冷却
+                    newest_ok = max(merged) if merged else 0
+                    if newest_ok <= checked_at:
+                        until = checked_at + self.VIDEO_WEEKLY_COOLDOWN_SEC
+                        if until > now and cur_until < until - 60:
+                            a["video_cooldown_until"] = int(until)
+                            a["video_quota_streak"] = max(1, int(a.get("video_quota_streak") or 0))
+                            wake_str = self.format_cooldown_wake(int(until), now)
+                            a["note"] = f"⏳ 视频7天额度冷却至 {wake_str}（24h已出 {len(merged)} 条）: {saved_reason[:130]}"
+                            changed = True
             if changed:
                 _write(self.cfg.accounts_file, self.accounts)
 

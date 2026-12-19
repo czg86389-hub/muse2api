@@ -1382,22 +1382,23 @@ class MuseEngine:
         "  var primary = isVid ? (v || img) : (img || v);"
         "  var src = primary ? (primary.currentSrc || primary.src || '') : '';"
         "  var wrap = el.querySelector('[data-hatch-video-wrapper]');"
-        "  if(src && !seen.has(src)){"
-        "    seen.add(src);"
-        "    list.push({"
-        "      tid: tid || el.getAttribute('data-testid') || (isVid ? 'video' : 'image'),"
-        "      hasVideo: !!v,"
-        "      hasImg: !!img,"
-        "      src: src,"
-        "      vSrc: v ? (v.currentSrc || v.src || '') : '',"
-        "      iSrc: img ? (img.currentSrc || img.src || '') : '',"
-        "      w: primary ? (primary.videoWidth || primary.naturalWidth || 0) : 0,"
-        "      h: primary ? (primary.videoHeight || primary.naturalHeight || 0) : 0,"
-        "      videoWrapper: !!wrap,"
-        "      videoReady: wrap ? (wrap.getAttribute('data-hatch-video-ready') || '') : '',"
-        "      label: (wrap || el).getAttribute('aria-label') || ''"
-        "    });"
-        "  }"
+        "  var isPresentation = (tid || '').indexOf('hatch-chat-attachment-presentation-') === 0;"
+        "  if(!src && !isPresentation) return;"
+        "  if(src && seen.has(src)) return;"
+        "  if(src) seen.add(src);"
+        "  list.push({"
+        "    tid: tid || el.getAttribute('data-testid') || (isVid ? 'video' : 'image'),"
+        "    hasVideo: !!v,"
+        "    hasImg: !!img,"
+        "    src: src,"
+        "    vSrc: v ? (v.currentSrc || v.src || '') : '',"
+        "    iSrc: img ? (img.currentSrc || img.src || '') : '',"
+        "    w: primary ? (primary.videoWidth || primary.naturalWidth || 0) : 0,"
+        "    h: primary ? (primary.videoHeight || primary.naturalHeight || 0) : 0,"
+        "    videoWrapper: !!wrap,"
+        "    videoReady: wrap ? (wrap.getAttribute('data-hatch-video-ready') || '') : '',"
+        "    label: (wrap || el).getAttribute('aria-label') || ''"
+        "  });"
         "}"
         "document.querySelectorAll('[data-testid^=\"hatch-chat-attachment-presentation-\"]').forEach(function(a){ addEl(a, a.getAttribute('data-testid')); });"
         "document.querySelectorAll('div[class*=\"hatch-agent-bubble-bg\"] img, div[class*=\"hatch-agent-bubble-bg\"] video').forEach(function(m){"
@@ -1613,12 +1614,16 @@ class MuseEngine:
             self._scroll_bottom()
             atts = self.attachments()
             # 严格按期望类型挑选附件，绝不接受跨模态兜底（如将视频请求降级为图片封面）
+            # 同时区分真正的媒体卡片（含尚未加载出视频源的 video 占位卡片）与非媒体文件卡片
+            # （如助手保存 brief 的 markdown.0-hw6j 文件卡片）：非媒体文件卡片不得屏蔽拒答/额度耗尽快失败。
             matching_atts = []
+            media_att_cnt = 0
             for a in atts:
                 tid = (a.get("tid") or "").lower()
                 has_video = bool(a.get("hasVideo"))
                 src = a.get("src") or ""
                 v_src = a.get("vSrc") or ""
+                is_doc_file = ("presentation-file" in tid) or tid.endswith("-file")
                 if expect == "video":
                     # tid 含 "video" 不足以命中：muse 会先把 data-testid 标成
                     # ...-presentation-video，此时 <video> 可能尚未挂上，_ATT_JS 的
@@ -1632,10 +1637,16 @@ class MuseEngine:
                         or src.endswith((".mp4", ".webm", ".mov"))
                         or bool(a.get("videoWrapper"))
                     )
+                    is_media_card = is_match or ("video" in tid)
                 else:
-                    is_match = ("image" in tid) or (not has_video and not src.endswith((".mp4", ".webm", ".mov")))
+                    is_match = (not is_doc_file) and (
+                        ("image" in tid) or (not has_video and not src.endswith((".mp4", ".webm", ".mov")))
+                    )
+                    is_media_card = is_match or ("image" in tid)
                 if is_match:
                     matching_atts.append(a)
+                if is_media_card:
+                    media_att_cnt += 1
 
             att = matching_atts[-1] if matching_atts else None
             if att:
@@ -1676,17 +1687,20 @@ class MuseEngine:
             has_stop = False
             tail = ""
             try:
-                st_raw = self.page.js("""(function(){
+                st_raw = self.page.js("""(function(baseCnt){
                     var bs=[].slice.call(document.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]'))
                         .filter(function(b){return /hatch-agent-bubble-bg/.test(b.className||'');});
-                    var lastTxt = bs.length ? (bs[bs.length-1].innerText||'').trim() : '';
+                    var turn = bs.slice(Math.max(0, baseCnt));
+                    var picked = turn.length ? turn : bs.slice(-1);
+                    var turnTxt = picked.map(function(b){return (b.innerText||'').trim();})
+                        .filter(Boolean).join('\\n');
                     var hasStop = !!(document.querySelector('[data-testid="hatch-composer-stop-button"]')
                         || document.querySelector('button[aria-label*="Stop" i]')
                         || document.querySelector('button[aria-label*="停止"]'));
                     var tail = document.body ? (document.body.innerText||'').slice(-1200) : '';
-                    return JSON.stringify({cnt: bs.length, txt: lastTxt, stop: hasStop, tail: tail,
+                    return JSON.stringify({cnt: bs.length, txt: turnTxt, stop: hasStop, tail: tail,
                         path: location.pathname || '', href: location.href || ''});
-                })()""")
+                })(%d)""" % max(0, int(base_agent_cnt)))
                 st = json.loads(st_raw) if st_raw else {}
             except Exception:
                 st = {}
@@ -1735,7 +1749,7 @@ class MuseEngine:
             # （「等 Muse 通道可用再生成…」/「仅本次改用内置通道生成…」），不点就永远等不到附件。
             # 视频任务里自动点「内置通道」，点了之后继续等真正的视频。
             if (expect == "video" and option_clicks < 3 and cur_cnt > base_agent_cnt
-                    and cur_txt and not has_stop and len(atts) <= base_att_cnt
+                    and cur_txt and not has_stop and media_att_cnt <= base_att_cnt
                     and not self._media_quota_exhausted(cur_txt)):
                 if cur_txt == option_txt:
                     option_stable += 1
@@ -1756,7 +1770,7 @@ class MuseEngine:
             refusal_source = cur_txt if cur_cnt > base_agent_cnt else (
                 tail if seen_stop and not has_stop and elapsed > 20.0 else "")
             refusal = self._media_refusal_text(refusal_source, expect)
-            if refusal and not has_stop and len(atts) <= base_att_cnt:
+            if refusal and not has_stop and media_att_cnt <= base_att_cnt:
                 if refusal == refusal_last:
                     refusal_stable += 1
                 else:
@@ -1766,7 +1780,7 @@ class MuseEngine:
             else:
                 refusal_last, refusal_stable = "", 0
 
-            if cur_cnt > base_agent_cnt and cur_txt and not has_stop and len(atts) <= base_att_cnt:
+            if cur_cnt > base_agent_cnt and cur_txt and not has_stop and media_att_cnt <= base_att_cnt:
                 # Fast-fail when Muse explicitly says this account's rolling quota is exhausted
                 # (including "额度恢复后自动生成" which would otherwise stall 600s).
                 if self._media_quota_exhausted(cur_txt):
@@ -1807,7 +1821,7 @@ class MuseEngine:
             # avoids treating ordinary long video rendering as failure.
             if (expect == "video" and seen_stop and not has_stop
                     and path.rstrip("/").endswith("/thread/new")
-                    and cur_cnt <= base_agent_cnt and len(atts) <= base_att_cnt
+                    and cur_cnt <= base_agent_cnt and media_att_cnt <= base_att_cnt
                     and elapsed >= 180.0 and time.time() - last_activity >= 90.0):
                 raise MuseGenerationError(
                     "Muse 未建立视频任务线程，页面在提交结束后持续无响应（已提前停止等待）")
@@ -1961,13 +1975,13 @@ class MuseEngine:
         return clean[:limit]
 
     _QUOTA_EXHAUSTED_RE = re.compile(
-        r"(?:滚动\s*24\s*小时[^。！？!?\n]{0,40}(?:已耗尽|耗尽|已用完|用完|用尽|达到上限|上限|已满|不足|限额|耗尽周期|同一额度周期|没法|无法|不能|没能|恢复后)|"
-        r"(?:视频|内置视频|图片|媒体|生成)?(?:通道|额度|配额|限额|积分)[^。！？!?\n]{0,24}(?:已耗尽|已用完|用尽|达到上限|已满|不足|仍在耗尽周期)|"
-        r"额度恢复后(?:再|自动)?(?:生成|交付|重试|处理)|"
-        r"(?:今日|今天|24\s*小时|每日|每天)[^。！？!?\n]{0,18}(?:额度|配额|次数|限额)[^。！？!?\n]{0,14}(?:耗尽|用完|上限|已满|不足)|"
+        r"(?:滚动\s*(?:24\s*小时|7\s*天)[^。！？!?\n]{0,40}(?:已耗尽|耗尽|已用完|用完|用尽|已达(?:到)?[^。！？!?\n]{0,16}上限|达到上限|达上限|上限|已满|不足|限额|耗尽周期|同一额度周期|没法|无法|不能|没能|恢复后)|"
+        r"(?:视频|内置视频|图片|媒体|生成)?(?:通道|额度|配额|限额|积分)[^。！？!?\n]{0,24}(?:已耗尽|已用完|用尽|已达(?:到)?[^。！？!?\n]{0,16}上限|达到上限|达上限|已满|不足|仍在耗尽周期)|"
+        r"(?:等)?额度恢复后[^。！？!?\n]{0,20}(?:生成|交付|重试|处理)|"
+        r"(?:今日|今天|24\s*小时|每日|每天|过去\s*7\s*天|最近\s*7\s*天|近\s*7\s*天|7\s*天|本周|每周|一周)[^。！？!?\n]{0,20}(?:视频|图片|媒体|生成)?(?:额度|配额|次数|限额|limit)[^。！？!?\n]{0,16}(?:耗尽|用完|已达|达到|上限|已满|不足|reached|exhausted|exceeded)|"
         r"返回了?限额|仍在耗尽周期|仍在同一额度周期|没有重复探额度|不再重复探额度|"
-        r"(?:rolling\s*24[\s-]*h(?:our)?|daily|24[\s-]*h(?:our)?)\s*(?:video\s*)?(?:quota|limit|allowance|credits?)\s*(?:is\s*)?(?:exhausted|reached|used\s*up|exceeded|depleted)|"
-        r"quota\s*(?:is\s*)?(?:exhausted|exceeded|reached|depleted|used\s*up)|"
+        r"(?:rolling\s*(?:24[\s-]*h(?:our)?|7[\s-]*days?)|past\s*7\s*days?|last\s*7\s*days?|daily|weekly|24[\s-]*h(?:our)?|7[\s-]*days?)\s*(?:video\s*)?(?:quota|limit|allowance|credits?)\s*(?:is\s*|has\s*been\s*)?(?:exhausted|reached|used\s*up|exceeded|depleted)|"
+        r"(?:quota|limit|allowance|credits?)\s*(?:for\s+(?:the\s+)?(?:past|last|rolling)\s*(?:24[\s-]*h(?:ours?)?|7\s*days?)\s*)?(?:is\s*|has\s*been\s*)?(?:exhausted|exceeded|reached|depleted|used\s*up)|"
         r"out\s*of\s*(?:credits?|quota)|\blimit\s*reached\b)",
         re.I,
     )
@@ -1977,9 +1991,47 @@ class MuseEngine:
         clean = cls._clean_model_text(text, limit=2000)
         return bool(clean and cls._QUOTA_EXHAUSTED_RE.search(clean))
 
+    # Muse can answer a video request in two assistant bubbles: a first status
+    # bubble ("已按…生成启动…完成后交付" / "按 brief 生成：…") and the result with
+    # the video card in a later bubble. The first bubble is not a refusal.
+    _MEDIA_PROGRESS_RE = re.compile(
+        r"(?:已|已经|正在|开始|启动|提交|排队|按|按照|根据)[^。！？!?\n]{0,48}(?:生成|制作|渲染|创作)|"
+        r"(?:生成|渲染|制作)[^。！？!?\n]{0,12}(?:启动|开始|已提交|排队|进行中|执行中)|"
+        r"(?:生成|渲染|制作)(?:完成|好|结束)?(?:后|之后)[^。！？!?\n]{0,30}"
+        r"(?:交付|发给你|发你|核验|返回|提供|发送)|"
+        r"(?:完成后|稍后|随后|稍等|待会)[^。！？!?\n]{0,24}(?:交付|发给你|发你|核验|提供|发送)|"
+        r"(?:成品|文件|视频|图片|媒体|结果)[^。！？!?\n]{0,8}(?:保存|存放|存储|附上|附后|见附件|见下方)|"
+        r"(?:保存|存放|存储)(?:在|至|到)[^。！？!?\n]{0,20}|"
+        r"\b(?:file|video|image|result|output|clip)\b[^.\n]{0,30}"
+        r"\b(?:saved|stored|attached)\b|"
+        r"\b(?:start(?:ed|ing)?|began|beginning|currently)\b[^.\n]{0,40}"
+        r"\b(?:generat(?:e|ing|ion)|render(?:ing|ed)?|creat(?:e|ing|ion))\b|"
+        r"\b(?:generation|render|creation)\b[^.\n]{0,30}"
+        r"\b(?:started|begun|underway|in\s+progress|running|queued)\b|"
+        r"\b(?:will|i['’]?ll|we['’]?ll)\b[^.\n]{0,40}"
+        r"\b(?:deliver|send|share|verify|provide)\b[^.\n]{0,60}\b(?:once|when|after)\b|"
+        r"\b(?:once|when|after)\b[^.\n]{0,40}\b(?:done|complete|completed|finished|ready)\b"
+        r"[^.\n]{0,40}\b(?:deliver|send|share|verify|provide)\b",
+        re.I,
+    )
+    _MEDIA_PROGRESS_BLOCK_RE = re.compile(
+        r"配额|额度|限额|积分|上限|不支持|不允许|拒绝|抱歉|违规|政策|安全|地区|国家|"
+        r"无法|不能|未能|提示词|"
+        r"quota|credits?\b|limit\s+reached|not\s+allowed|\bpolicy\b|refus\w*|"
+        r"\bregion\b|\bcountry\b|\bsorry\b|\bunable\b|\bcannot\b|\bfailed\b|[？?]",
+        re.I,
+    )
+
+    @classmethod
+    def _media_progress_pending(cls, text: str) -> bool:
+        clean = cls._clean_model_text(text, limit=2000)
+        if not clean or cls._MEDIA_PROGRESS_BLOCK_RE.search(clean):
+            return False
+        return bool(cls._MEDIA_PROGRESS_RE.search(clean))
+
     @classmethod
     def _media_status_pending(cls, text: str) -> bool:
-        """A success claim can precede an attachment; it is never delivery proof."""
+        """A success claim or start-status note can precede an attachment; neither is delivery proof."""
         if cls._media_quota_exhausted(text):
             return False
         if re.search(
@@ -1994,7 +2046,7 @@ class MuseEngine:
                 r"\b(?:video|image|render|upload)\b[^.\n]{0,32}\bfailed\b",
                 text, re.I):
             return False
-        return bool(re.search(
+        return cls._media_progress_pending(text) or bool(re.search(
             r"\.(?:webp|png|jpe?g|mp4|webm)|imagine_media|deliverable|"
             r"generated\s+.*image|verified\s+generated|artifact|"
             r"(?:^|[。.!！\n])\s*我?已经?按照?[^，,。.!！？?；;\n]{1,48}(?:作为|用作)"
@@ -2670,13 +2722,29 @@ class MuseEngine:
         if self._send(prompt) not in ("clicked", "enter-sent"):
             raise MuseGenerationError("提示词发送未确认，已停止生成")
         os.makedirs(self.cfg.media_dir, exist_ok=True)
+        base_media_att_cnt = 0
+        for a in atts_before:
+            tid = (a.get("tid") or "").lower()
+            has_video = bool(a.get("hasVideo"))
+            src = a.get("src") or ""
+            v_src = a.get("vSrc") or ""
+            is_doc_file = ("presentation-file" in tid) or tid.endswith("-file")
+            if expect == "video":
+                is_card = (has_video or bool(v_src) or src.endswith((".mp4", ".webm", ".mov"))
+                           or bool(a.get("videoWrapper")) or ("video" in tid))
+            else:
+                is_card = (not is_doc_file) and (
+                    ("image" in tid) or (not has_video and not src.endswith((".mp4", ".webm", ".mov")))
+                )
+            if is_card:
+                base_media_att_cnt += 1
         # 页面若把刚上传的素材渲染成"结果"，按哈希识别出来并继续等待真正的成品
         while time.monotonic() < deadline:
             if stop_event is not None and stop_event.is_set():
                 raise MuseGenerationError("任务已取消")
             att = self._wait_attachment(
                 baseline_src, max(0, deadline - time.monotonic()), expect, on_progress=on_progress,
-                base_agent_cnt=base_agent_cnt, base_att_cnt=len(atts_before),
+                base_agent_cnt=base_agent_cnt, base_att_cnt=base_media_att_cnt,
                 stop_event=stop_event, baseline_sources=baseline_sources
             )
             if not att:
