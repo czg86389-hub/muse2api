@@ -29,6 +29,7 @@ for text in (
         "视频生成失败：内容违反使用政策。",
         "视频没生成成功：你这个账号所在的国家/地区目前不支持视频生成。",
         "账号视频额度已用完，今日无法生成视频。",
+        "等额度恢复后再按这个 brief 生成\n我上传原视频和中年男性照片",
         "要我按 16:9、严格 5 秒生成吗？",
         "好的，请问你想要什么风格？",
         "成品无法保存在指定位置。",
@@ -48,7 +49,7 @@ class FakeClock:
         self.now += seconds
 
 
-def run_wait(text, timeout=300, video_at=None, placeholder_at=None):
+def run_wait(text, timeout=300, video_at=None, placeholder_at=None, extra_atts=None, expect="video"):
     clock = FakeClock()
     video_att = {"tid": "hatch-chat-attachment-presentation-video",
                  "src": "https://muse.example/poster.webp",
@@ -68,11 +69,12 @@ def run_wait(text, timeout=300, video_at=None, placeholder_at=None):
         return json.dumps(state)
 
     def attachments():
+        items = list(extra_atts or ())
         if video_at is not None and clock.now >= video_at:
-            return [video_att]
-        if placeholder_at is not None and clock.now >= placeholder_at:
-            return [placeholder_att]
-        return []
+            items.append(video_att)
+        elif placeholder_at is not None and clock.now >= placeholder_at:
+            items.append(placeholder_att)
+        return items
 
     engine = engine_module.MuseEngine(SimpleNamespace(profile_dir=tempfile.gettempdir()))
     engine.page = SimpleNamespace(js=js)
@@ -80,7 +82,7 @@ def run_wait(text, timeout=300, video_at=None, placeholder_at=None):
     engine._scroll_bottom = lambda: None
     with patch.object(engine_module, "time", clock):
         try:
-            result = engine._wait_attachment("", timeout, "video")
+            result = engine._wait_attachment("", timeout, expect)
         except Exception as exc:  # noqa: BLE001
             return clock.now, None, exc
         return clock.now, result, None
@@ -119,4 +121,45 @@ print("PASS: save-location bubble plus placeholder card waits for the real video
 elapsed, result, exc = run_wait("成品保存在\n。", timeout=60.0, placeholder_at=5.0)
 assert exc is None and result is None and elapsed >= 60.0, (elapsed, result, exc)
 print("PASS: placeholder video card suppresses early text-only refusal")
+
+markdown_file_att = {
+    "tid": "hatch-chat-attachment-presentation-file",
+    "src": "https://muse.ai/_next/static/immutable/media/markdown.0-hw6j",
+    "vSrc": "",
+    "hasVideo": False,
+    "hasImg": False,
+    "w": 0,
+    "h": 0,
+}
+
+assert engine_module.MuseEngine._media_quota_exhausted(
+    "等额度恢复后再按这个 brief 生成\n我上传原视频和中年男性照片"
+)
+elapsed, result, exc = run_wait(
+    "等额度恢复后再按这个 brief 生成\n我上传原视频和中年男性照片",
+    timeout=300.0,
+    extra_atts=[markdown_file_att],
+)
+assert isinstance(exc, engine_module.MuseQuotaExhaustedError), (elapsed, result, exc)
+assert elapsed < 15.0, elapsed
+print("PASS: markdown file card + quota-option buttons fast-fail as MuseQuotaExhaustedError")
+
+elapsed, result, exc = run_wait(
+    "请先上传原视频和参考照片，我现在无法直接替换脸部。",
+    timeout=300.0,
+    extra_atts=[markdown_file_att],
+)
+assert isinstance(exc, engine_module.MuseModelRefusalError), (elapsed, result, exc)
+assert elapsed < 20.0, elapsed
+print("PASS: markdown file card + refusal text fast-fail as MuseModelRefusalError")
+
+elapsed, result, exc = run_wait(
+    "图片未生成，请上传参考图。",
+    timeout=60.0,
+    extra_atts=[markdown_file_att],
+    expect="image",
+)
+assert isinstance(exc, engine_module.MuseModelRefusalError), (elapsed, result, exc)
+assert elapsed < 20.0, elapsed
+print("PASS: markdown file card is not mistaken for an image result")
 

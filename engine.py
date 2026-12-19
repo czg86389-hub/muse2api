@@ -1614,12 +1614,16 @@ class MuseEngine:
             self._scroll_bottom()
             atts = self.attachments()
             # 严格按期望类型挑选附件，绝不接受跨模态兜底（如将视频请求降级为图片封面）
+            # 同时区分真正的媒体卡片（含尚未加载出视频源的 video 占位卡片）与非媒体文件卡片
+            # （如助手保存 brief 的 markdown.0-hw6j 文件卡片）：非媒体文件卡片不得屏蔽拒答/额度耗尽快失败。
             matching_atts = []
+            media_att_cnt = 0
             for a in atts:
                 tid = (a.get("tid") or "").lower()
                 has_video = bool(a.get("hasVideo"))
                 src = a.get("src") or ""
                 v_src = a.get("vSrc") or ""
+                is_doc_file = ("presentation-file" in tid) or tid.endswith("-file")
                 if expect == "video":
                     # tid 含 "video" 不足以命中：muse 会先把 data-testid 标成
                     # ...-presentation-video，此时 <video> 可能尚未挂上，_ATT_JS 的
@@ -1633,10 +1637,16 @@ class MuseEngine:
                         or src.endswith((".mp4", ".webm", ".mov"))
                         or bool(a.get("videoWrapper"))
                     )
+                    is_media_card = is_match or ("video" in tid)
                 else:
-                    is_match = ("image" in tid) or (not has_video and not src.endswith((".mp4", ".webm", ".mov")))
+                    is_match = (not is_doc_file) and (
+                        ("image" in tid) or (not has_video and not src.endswith((".mp4", ".webm", ".mov")))
+                    )
+                    is_media_card = is_match or ("image" in tid)
                 if is_match:
                     matching_atts.append(a)
+                if is_media_card:
+                    media_att_cnt += 1
 
             att = matching_atts[-1] if matching_atts else None
             if att:
@@ -1677,17 +1687,20 @@ class MuseEngine:
             has_stop = False
             tail = ""
             try:
-                st_raw = self.page.js("""(function(){
+                st_raw = self.page.js("""(function(baseCnt){
                     var bs=[].slice.call(document.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]'))
                         .filter(function(b){return /hatch-agent-bubble-bg/.test(b.className||'');});
-                    var lastTxt = bs.length ? (bs[bs.length-1].innerText||'').trim() : '';
+                    var turn = bs.slice(Math.max(0, baseCnt));
+                    var picked = turn.length ? turn : bs.slice(-1);
+                    var turnTxt = picked.map(function(b){return (b.innerText||'').trim();})
+                        .filter(Boolean).join('\\n');
                     var hasStop = !!(document.querySelector('[data-testid="hatch-composer-stop-button"]')
                         || document.querySelector('button[aria-label*="Stop" i]')
                         || document.querySelector('button[aria-label*="停止"]'));
                     var tail = document.body ? (document.body.innerText||'').slice(-1200) : '';
-                    return JSON.stringify({cnt: bs.length, txt: lastTxt, stop: hasStop, tail: tail,
+                    return JSON.stringify({cnt: bs.length, txt: turnTxt, stop: hasStop, tail: tail,
                         path: location.pathname || '', href: location.href || ''});
-                })()""")
+                })(%d)""" % max(0, int(base_agent_cnt)))
                 st = json.loads(st_raw) if st_raw else {}
             except Exception:
                 st = {}
@@ -1736,7 +1749,7 @@ class MuseEngine:
             # （「等 Muse 通道可用再生成…」/「仅本次改用内置通道生成…」），不点就永远等不到附件。
             # 视频任务里自动点「内置通道」，点了之后继续等真正的视频。
             if (expect == "video" and option_clicks < 3 and cur_cnt > base_agent_cnt
-                    and cur_txt and not has_stop and len(atts) <= base_att_cnt
+                    and cur_txt and not has_stop and media_att_cnt <= base_att_cnt
                     and not self._media_quota_exhausted(cur_txt)):
                 if cur_txt == option_txt:
                     option_stable += 1
@@ -1757,7 +1770,7 @@ class MuseEngine:
             refusal_source = cur_txt if cur_cnt > base_agent_cnt else (
                 tail if seen_stop and not has_stop and elapsed > 20.0 else "")
             refusal = self._media_refusal_text(refusal_source, expect)
-            if refusal and not has_stop and len(atts) <= base_att_cnt:
+            if refusal and not has_stop and media_att_cnt <= base_att_cnt:
                 if refusal == refusal_last:
                     refusal_stable += 1
                 else:
@@ -1767,7 +1780,7 @@ class MuseEngine:
             else:
                 refusal_last, refusal_stable = "", 0
 
-            if cur_cnt > base_agent_cnt and cur_txt and not has_stop and len(atts) <= base_att_cnt:
+            if cur_cnt > base_agent_cnt and cur_txt and not has_stop and media_att_cnt <= base_att_cnt:
                 # Fast-fail when Muse explicitly says this account's rolling quota is exhausted
                 # (including "额度恢复后自动生成" which would otherwise stall 600s).
                 if self._media_quota_exhausted(cur_txt):
@@ -1808,7 +1821,7 @@ class MuseEngine:
             # avoids treating ordinary long video rendering as failure.
             if (expect == "video" and seen_stop and not has_stop
                     and path.rstrip("/").endswith("/thread/new")
-                    and cur_cnt <= base_agent_cnt and len(atts) <= base_att_cnt
+                    and cur_cnt <= base_agent_cnt and media_att_cnt <= base_att_cnt
                     and elapsed >= 180.0 and time.time() - last_activity >= 90.0):
                 raise MuseGenerationError(
                     "Muse 未建立视频任务线程，页面在提交结束后持续无响应（已提前停止等待）")
@@ -1964,7 +1977,7 @@ class MuseEngine:
     _QUOTA_EXHAUSTED_RE = re.compile(
         r"(?:滚动\s*(?:24\s*小时|7\s*天)[^。！？!?\n]{0,40}(?:已耗尽|耗尽|已用完|用完|用尽|已达(?:到)?[^。！？!?\n]{0,16}上限|达到上限|达上限|上限|已满|不足|限额|耗尽周期|同一额度周期|没法|无法|不能|没能|恢复后)|"
         r"(?:视频|内置视频|图片|媒体|生成)?(?:通道|额度|配额|限额|积分)[^。！？!?\n]{0,24}(?:已耗尽|已用完|用尽|已达(?:到)?[^。！？!?\n]{0,16}上限|达到上限|达上限|已满|不足|仍在耗尽周期)|"
-        r"额度恢复后(?:再|自动)?(?:生成|交付|重试|处理)|"
+        r"(?:等)?额度恢复后[^。！？!?\n]{0,20}(?:生成|交付|重试|处理)|"
         r"(?:今日|今天|24\s*小时|每日|每天|过去\s*7\s*天|最近\s*7\s*天|近\s*7\s*天|7\s*天|本周|每周|一周)[^。！？!?\n]{0,20}(?:视频|图片|媒体|生成)?(?:额度|配额|次数|限额|limit)[^。！？!?\n]{0,16}(?:耗尽|用完|已达|达到|上限|已满|不足|reached|exhausted|exceeded)|"
         r"返回了?限额|仍在耗尽周期|仍在同一额度周期|没有重复探额度|不再重复探额度|"
         r"(?:rolling\s*(?:24[\s-]*h(?:our)?|7[\s-]*days?)|past\s*7\s*days?|last\s*7\s*days?|daily|weekly|24[\s-]*h(?:our)?|7[\s-]*days?)\s*(?:video\s*)?(?:quota|limit|allowance|credits?)\s*(?:is\s*|has\s*been\s*)?(?:exhausted|reached|used\s*up|exceeded|depleted)|"
@@ -2709,13 +2722,29 @@ class MuseEngine:
         if self._send(prompt) not in ("clicked", "enter-sent"):
             raise MuseGenerationError("提示词发送未确认，已停止生成")
         os.makedirs(self.cfg.media_dir, exist_ok=True)
+        base_media_att_cnt = 0
+        for a in atts_before:
+            tid = (a.get("tid") or "").lower()
+            has_video = bool(a.get("hasVideo"))
+            src = a.get("src") or ""
+            v_src = a.get("vSrc") or ""
+            is_doc_file = ("presentation-file" in tid) or tid.endswith("-file")
+            if expect == "video":
+                is_card = (has_video or bool(v_src) or src.endswith((".mp4", ".webm", ".mov"))
+                           or bool(a.get("videoWrapper")) or ("video" in tid))
+            else:
+                is_card = (not is_doc_file) and (
+                    ("image" in tid) or (not has_video and not src.endswith((".mp4", ".webm", ".mov")))
+                )
+            if is_card:
+                base_media_att_cnt += 1
         # 页面若把刚上传的素材渲染成"结果"，按哈希识别出来并继续等待真正的成品
         while time.monotonic() < deadline:
             if stop_event is not None and stop_event.is_set():
                 raise MuseGenerationError("任务已取消")
             att = self._wait_attachment(
                 baseline_src, max(0, deadline - time.monotonic()), expect, on_progress=on_progress,
-                base_agent_cnt=base_agent_cnt, base_att_cnt=len(atts_before),
+                base_agent_cnt=base_agent_cnt, base_att_cnt=base_media_att_cnt,
                 stop_event=stop_event, baseline_sources=baseline_sources
             )
             if not att:
