@@ -207,4 +207,25 @@ with tempfile.TemporaryDirectory() as home:
         raise AssertionError("create_video should fast-fail 503 when all video accounts are cooling")
     print("PASS: 7-day cooldown, legacy cooldown upgrade on boot, and 503 fast-fail on all-cooling pool")
 
+    # 9. Startup seeding uses completion time (updated_at) without double-counting and cleans legacy created_at duplicates.
+    app.store.clear_video_cooldown(a1["id"])
+    a1_obj = app.store.get_account(a1["id"])
+    evicted_ts = now - 10 * 3600
+    t1_start, t1_done = now - 3600, now - 3600 + 180
+    t2_start, t2_done = now - 1800, now - 1800 + 150
+    # Simulate legacy dirty state: evicted_ts (no longer in tasks.json) + duplicated (start, done) pairs
+    a1_obj["video_timestamps"] = [evicted_ts, t1_start, t1_done, t2_start, t2_done]
+    app.store.tasks = {
+        "t_dup_1": {"kind": "video", "account": a1["id"], "status": "completed",
+                    "created_at": t1_start, "updated_at": t1_done},
+        "t_dup_2": {"kind": "video", "account": a1["id"], "status": "completed",
+                    "created_at": t2_start, "updated_at": t2_done},
+    }
+    app.store.seed_video_history_from_tasks()
+    assert a1_obj["video_timestamps"] == [evicted_ts, t1_done, t2_done], a1_obj["video_timestamps"]
+    # Seeding a second time stays strictly idempotent
+    app.store.seed_video_history_from_tasks()
+    assert a1_obj["video_timestamps"] == [evicted_ts, t1_done, t2_done], a1_obj["video_timestamps"]
+    print("PASS: startup seeding deduplicates by completion time and cleans legacy created_at duplicates")
+
 print("ALL VIDEO ROLLING COOLDOWN TESTS PASSED!")

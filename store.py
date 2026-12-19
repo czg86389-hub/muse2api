@@ -391,7 +391,10 @@ class Store:
         with _LOCK:
             now = int(time.time())
             cutoff = now - self.VIDEO_WINDOW_SEC
-            by_acc_ok: dict[str, list[int]] = {}
+            # 每条已完成任务同时记录 (created_at, completed_at)：
+            # 1) 回填时统一使用 completed_at（与 record_video_success 写入的完成时刻一致），避免重启双计；
+            # 2) 自动清洗旧版本把同一任务的 created_at 也误写入 video_timestamps 造成的 2x 重复计数。
+            by_acc_ok_pairs: dict[str, list[tuple[int, int]]] = {}
             by_acc_latest: dict[str, dict] = {}
             tasks_iter = self.tasks.values() if isinstance(self.tasks, dict) else (self.tasks or [])
             for t in tasks_iter:
@@ -400,27 +403,36 @@ class Store:
                 aid = t.get("account")
                 if not aid:
                     continue
-                ts = int(t.get("created_at") or 0)
+                created_ts = int(t.get("created_at") or 0)
+                done_ts = int(t.get("updated_at") or created_ts or 0)
                 st = t.get("status")
-                if st == "completed" and ts > cutoff:
-                    by_acc_ok.setdefault(aid, []).append(ts)
+                if st == "completed" and done_ts > cutoff:
+                    by_acc_ok_pairs.setdefault(aid, []).append((created_ts, done_ts))
                 if st not in ("completed", "failed"):
                     continue
                 err_s = str(t.get("error") or "")
                 if st == "failed" and any(ign in err_s for ign in ("服务重启中断", "已取消", "另一路并行生成已先出片")):
                     continue
                 prev = by_acc_latest.get(aid)
-                if prev is None or ts > int(prev.get("created_at") or 0):
+                prev_ts = int(prev.get("updated_at") or prev.get("created_at") or 0) if prev else 0
+                if prev is None or done_ts > prev_ts:
                     by_acc_latest[aid] = t
 
             changed = False
             for a in self.accounts:
                 aid = a["id"]
                 existing = self._prune_video_ts(a, now)
-                merged = list(existing)
-                for ts in sorted(by_acc_ok.get(aid, [])):
-                    if not any(abs(ts - x) <= 5 for x in merged):
-                        merged.append(ts)
+                pairs = by_acc_ok_pairs.get(aid, [])
+                # 若 existing 里残留了同一条已完成任务的 created_at（且与 completed_at 相差 >5s），先清洗掉
+                dup_starts = [s for (s, d) in pairs if s > 0 and abs(d - s) > 5]
+                merged = [
+                    x for x in existing
+                    if not (any(abs(x - s) <= 5 for s in dup_starts)
+                            and not any(abs(x - d) <= 5 for (_, d) in pairs))
+                ]
+                for (_, done_ts) in sorted(pairs, key=lambda p: p[1]):
+                    if not any(abs(done_ts - x) <= 5 for x in merged):
+                        merged.append(done_ts)
                 merged.sort()
                 if merged != (a.get("video_timestamps") or []):
                     a["video_timestamps"] = merged
