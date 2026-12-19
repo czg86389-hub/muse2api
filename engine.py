@@ -1595,6 +1595,7 @@ class MuseEngine:
         t_start = time.time()
         stable_src, stable_n = "", 0
         last_txt, txt_stable = "", 0
+        pending_txt, pending_since = "", 0.0
         refusal_last, refusal_stable = "", 0
         quota_last, quota_stable = "", 0
         seen_stop = False
@@ -1748,6 +1749,7 @@ class MuseEngine:
                         option_clicks += 1
                         option_txt, option_stable = "", 0
                         last_txt, txt_stable = "", 0
+                        pending_txt, pending_since = "", 0.0
                         refusal_last, refusal_stable = "", 0
                         log.info("【视频通道】助手只回了文字并给出通道选项，已自动点击: %s", clicked)
             else:
@@ -1783,6 +1785,7 @@ class MuseEngine:
                 # Media-status text can precede a real attachment; do not fail on it.
                 is_media_report = self._media_status_pending(cur_txt)
                 if not is_media_report:
+                    pending_txt, pending_since = "", 0.0
                     if cur_txt == last_txt:
                         txt_stable += 1
                     else:
@@ -1794,12 +1797,26 @@ class MuseEngine:
                         if self._media_service_busy(cur_txt):
                             raise MuseServiceBusyError(
                                 f"Muse 媒体服务暂时不可用（上游过载/503），本次未生成媒体: {clean}")
+                        if re.search(
+                                r"This message couldn['’]t be displayed|"
+                                r"\bScheduled\s+task\b|\bView\s+scheduled\s+task\b",
+                                cur_txt, re.I):
+                            raise MuseGenerationError(
+                                f"单账号返回异常或触发风控拦截（已切换账号重试）: {clean}")
                         raise MuseModelRefusalError(
                             f"模型未生成媒体，仅返回文本: {clean}")
                 else:
                     txt_stable = 0
+                    if cur_txt != pending_txt or pending_since <= 0.0:
+                        pending_txt, pending_since = cur_txt, time.time()
+                    elif (time.time() - pending_since >= 420.0
+                          and deadline - time.time() >= 60.0):
+                        clean = self._clean_model_text(cur_txt)
+                        raise MuseGenerationError(
+                            f"模型回复生成中但逾 420 秒仍未产出媒体（疑似后台丢单或账号风控），切换账号重试: {clean}")
             else:
                 txt_stable = 0
+                pending_txt, pending_since = "", 0.0
                 quota_last, quota_stable = "", 0
 
             # Muse accepted the click but never created a thread. Requiring a completed
@@ -1979,12 +1996,21 @@ class MuseEngine:
 
     @classmethod
     def _media_status_pending(cls, text: str) -> bool:
-        """A success claim can precede an attachment; it is never delivery proof."""
-        if cls._media_quota_exhausted(text):
+        """A success claim or active generation notice can precede an attachment; never delivery proof."""
+        if cls._media_quota_exhausted(text) or cls._media_service_busy(text):
+            return False
+        stripped = (text or "").strip()
+        if not stripped or stripped.endswith(("?", "？")):
             return False
         if re.search(
-                r"(?:未|没(?:有)?|无法|不能|未能)[^。！？!?\n]{0,16}(?:生成|制作|提供|完成)|"
-                r"(?:生成|制作|渲染|处理)[^。！？!?\n]{0,12}(?:失败|未成功)|"
+                r"(?:未|没(?:有)?|无法|不能|未能|暂未)[^。！？!?\n]{0,16}(?:生成|制作|提供|完成|交付)|"
+                r"(?:生成|制作|渲染|处理)[^。！？!?\n]{0,12}(?:失败|未成功|出错|异常)|"
+                r"\bScheduled\s+task\b|\bView\s+scheduled\s+task\b|定时任务|自动重试|"
+                r"(?:分钟|小时)后[^。！？!?\n]{0,16}(?:再|自动)?(?:重试|生成)|"
+                r"\b(?:retry|retrying|try\s+again)\s+in\s+\d+\s*(?:min|minute|hour)|"
+                r"This message couldn['’]t be displayed|风控|受限|违规|"
+                r"(?:要我|需要我|是否|要不要)[^。！？!?\n]{0,36}(?:生成|重试)|"
+                r"生成(?:提示词|文案|脚本|清单|计划|标题)|"
                 r"\b(?:not|never|hasn['’]t|wasn['’]t|isn['’]t)\s+(?:(?:be|been|successfully)\s+){0,3}"
                 r"(?:generated|created|completed|ready)|"
                 r"\b(?:no|without)\s+(?:video|clip|image|picture|animation)\b"
@@ -2000,23 +2026,28 @@ class MuseEngine:
             r"(?:^|[。.!！\n])\s*我?已经?按照?[^，,。.!！？?；;\n]{1,48}(?:作为|用作)"
             r"(?:第一帧|首帧)(?:参考图)?生成了?(?:视频)?(?=\s*(?:[，,。.!！；;]|$))|"
             r"^(?:已(?:经)?(?:成功)?生成|生成好了|生成完毕|已完成|做好了)(?:[，。！\s]|$)|"
+            r"^(?:视频|影片|短片|图片|图像)?生成中(?:[，,。.!！…\s]|$)|"
+            r"(?:生成中|正在[^。！？!?\n]{0,36}生成)[^。！？!?\n]{0,24}(?:完成后|生成完|做好后)?直接发|"
+            r"正在(?:用|使用|基于|按|按照|根据|为你)?[^。！？!?\n]{0,48}生成[^。！？!?\n]{0,24}(?:视频|短片|影片|图片|图像)|"
+            r"^已收到[^\n]{0,40}(?:我来|这就|马上|正在|只用|使用|按)[^。！？!?\n]{0,48}生成[^。！？!?\n]{0,24}(?:视频|短片|影片|图片|图像)|"
             r"(?:视频|影片|短片|图片|图像)[^。！？!?\n]{0,40}"
-            r"(?:已(?:经)?(?:成功)?生成|生成(?:成功|好了|完毕|完成)|已(?:经)?完成|做好了)|"
+            r"(?:已(?:经)?(?:成功)?生成|生成(?:成功|好了|完毕|完成|中)|已(?:经)?完成|做好了)|"
             r"(?:已(?:经)?(?:成功)?生成|生成好了|生成完毕|已完成|做好了)"
             r"[^。！？!?\n]{0,32}(?:视频|影片|短片|图片|图像)|"
             r"\b(?:video|clip|image|picture|animation)\b[^.\n]{0,60}"
             r"\b(?:generated|created|rendered|completed|ready)\b|"
-            r"\b(?:generated|created|rendered|completed)\b[^.\n]{0,32}"
+            r"\b(?:generated|created|rendered|completed|generating|creating|rendering)\b[^.\n]{0,40}"
             r"\b(?:video|clip|image|picture|animation)\b", text, re.I))
 
     # Muse's agent reports its own media-backend outages in prose, e.g.
     # "视频服务那边暂时过载了（503）" / "视频生成服务暂时不可用" / "video service is overloaded".
     _SERVICE_BUSY_RE = re.compile(
         r"(?:\b50[234]\b|过载|超载|繁忙|拥挤|"
-        r"(?:服务|接口|后端|那边)[^。！？!?\n]{0,12}(?:暂时)?(?:不可用|无法使用|出错|返回(?:了)?(?:错误|不可用))|"
+        r"(?:在)?服务端失败|返回(?:了)?服务器错误|"
+        r"(?:服务|接口|后端|那边)[^。！？!?\n]{0,16}(?:暂时)?(?:不可用|无法使用|无法确认结果|出错|返回(?:了)?(?:服务器)?(?:错误|不可用))|"
         r"暂时不可用|暂不可用|"
         r"\boverload(?:ed)?\b|\btemporarily unavailable\b|\bservice unavailable\b|"
-        r"\b(?:service|server|backend)\b[^.\n]{0,40}\b(?:unavailable|down|busy|error)\b)",
+        r"\b(?:service|server|backend)\b[^.\n]{0,40}\b(?:unavailable|down|busy|error|failed)\b)",
         re.I)
     # Content/policy/region problems are not transient even if the reply also says "try again".
     _SERVICE_BUSY_EXCLUDE_RE = re.compile(

@@ -90,7 +90,11 @@ def cases(source):
     for label, text in (("cn_claim", cn), ("cn_claim_first_frame", first_frame),
                         ("cn_ready", "视频生成好了，时长6秒。"),
                         ("cn_short", "已生成，等待附件加载。"),
+                        ("cn_in_progress", "生成中，完成后直接发你。"),
+                        ("cn_generating_ref", "正在用你刚上传的这张图生成 8 秒 3:4 竖版视频。"),
+                        ("cn_received_gen", "已收到这张参考图，我来按 3:4、8 秒规格生成视频。"),
                         ("en_claim", en), ("en_ready", "Your video is ready."),
+                        ("en_generating", "Generating your 8-second 3:4 video now."),
                         ("verified_report", "verified generated artifact")):
         for delay in (15, 30, 60):
             result[f"{label}_{delay}"] = scenario(source, text, ready_at=delay)
@@ -142,7 +146,9 @@ def main():
     source = ROOT / "engine.py"
     result = cases(source)
     for name, item in result.items():
-        if name.startswith(("cn_claim_", "cn_ready_", "cn_short_", "en_claim_", "en_ready_", "verified_report_")):
+        if name.startswith(("cn_claim_", "cn_ready_", "cn_short_", "cn_in_progress_",
+                            "cn_generating_ref_", "cn_received_gen_",
+                            "en_claim_", "en_ready_", "en_generating_", "verified_report_")):
             assert item["outcome"] == "video", (name, item)
             assert item["elapsed"] >= int(name.rsplit("_", 1)[1]), (name, item)
         elif name in ("claim_no_attachment", "claim_only_cover", "cover_viewer_unavailable", "first_frame_no_attachment"):
