@@ -46,6 +46,20 @@ MAX_REFERENCE_IMAGE_BYTES = 40 * 1024 * 1024
 MAX_REFERENCE_TOTAL_BYTES = 100 * 1024 * 1024
 MAX_REFERENCE_VIDEO_SECONDS = 120
 _MIB = 1024 * 1024
+# muse.ai 网页端聊天输入框所有图片附件共享 8 MiB（8,388,608 字节）总内联预算，
+# 且前端仅支持自动压缩 JPEG/PNG（超预算的 WEBP 会直接报错拒收）。
+# 上传前按 7 MiB 预算做公平分配并预转码为 JPEG，留出 1 MiB 安全余量。
+MUSE_IMAGE_INLINE_BUDGET_BYTES = 7 * _MIB
+_IMAGE_COMPRESS_STEPS = (
+    (4096, 3),
+    (3072, 4),
+    (2560, 5),
+    (2048, 6),
+    (1600, 8),
+    (1280, 10),
+    (960, 12),
+    (720, 15),
+)
 
 # 允许上传到 muse 输入框的素材类型 -> 落盘扩展名。
 # 图片/视频/文档取自 muse 前端白名单；音频不在白名单里，但输入框接受，
@@ -239,6 +253,84 @@ class MuseSessionUnavailable(MuseGenerationError):
 
 class MuseModelRefusalError(MuseGenerationError):
     """Muse completed the turn with text instead of the requested media."""
+
+
+class MuseAttachmentRejectedError(MuseGenerationError):
+    """Muse's composer deterministically rejected an attachment (e.g. image budget / format)."""
+
+
+def _allocate_inline_budgets(sizes: list[int], total_budget: int) -> list[int]:
+    """Fair-share budget allocation matching muse.ai's inline image budget allocator."""
+    budgets = [0] * len(sizes)
+    ordered = sorted(((idx, max(0, int(sz))) for idx, sz in enumerate(sizes)), key=lambda item: item[1])
+    remaining = max(0, int(total_budget))
+    count = len(ordered)
+    for pos, (idx, sz) in enumerate(ordered):
+        share = remaining // (count - pos)
+        if sz <= share:
+            budgets[idx] = sz
+            remaining -= sz
+        else:
+            for tail_idx, _ in ordered[pos:]:
+                budgets[tail_idx] = share
+            break
+    return budgets
+
+
+def _compress_image_to_budget(
+    data: bytes, mime: str, max_bytes: int, work_dir: str, stem: str
+) -> tuple[bytes, str] | None:
+    """Transcode/downscale an oversized image to JPEG within max_bytes via ffmpeg."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        log.warning("参考图 %s 超出预算但系统未安装 ffmpeg，跳过预压缩", stem)
+        return None
+    ext = REFERENCE_MIME_EXT.get(mime, ".bin")
+    src_path = os.path.join(work_dir, f"_src_{stem}{ext}")
+    dst_path = os.path.join(work_dir, f"_out_{stem}.jpg")
+    best_bytes: bytes | None = None
+    try:
+        with open(src_path, "wb") as f:
+            f.write(data)
+        for max_side, qv in _IMAGE_COMPRESS_STEPS:
+            vf = (
+                f"[0:v]scale=min({max_side}\\,iw):min({max_side}\\,ih)"
+                ":force_original_aspect_ratio=decrease[fg];"
+                "color=c=white:s=16x16[bg];"
+                "[bg][fg]scale2ref[bg2][fg2];"
+                "[bg2][fg2]overlay=0:0:shortest=1,format=yuvj420p"
+            )
+            proc = subprocess.run(
+                [ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                 "-i", src_path, "-filter_complex", vf,
+                 "-frames:v", "1", "-q:v", str(qv), dst_path],
+                capture_output=True, text=True, timeout=30, check=False,
+            )
+            if proc.returncode != 0 or not os.path.isfile(dst_path):
+                log.warning("ffmpeg 预压缩参考图 %s 失败 (%dx q=%d): %s",
+                            stem, max_side, qv, (proc.stderr or "").strip()[:200])
+                continue
+            with open(dst_path, "rb") as f:
+                candidate = f.read()
+            if not candidate:
+                continue
+            if best_bytes is None or len(candidate) < len(best_bytes):
+                best_bytes = candidate
+            if len(candidate) <= max_bytes:
+                return candidate, "image/jpeg"
+        if best_bytes is not None and len(best_bytes) < len(data):
+            return best_bytes, "image/jpeg"
+        return None
+    except Exception as exc:  # noqa: BLE001
+        log.warning("预压缩参考图 %s 异常: %s", stem, exc)
+        return None
+    finally:
+        for tmp in (src_path, dst_path):
+            try:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+            except OSError:
+                pass
 
 
 class MuseServiceBusyError(MuseGenerationError):
@@ -2590,6 +2682,65 @@ class MuseEngine:
         return 0;
     })()"""
 
+    _COMPOSER_ALERT_JS = "(function(){" + _COMPOSER_ROOTS_JS + """
+        var rx = /too\\s+large\\s+to\\s+attach|too\\s+large\\s*\\(\\d+\\s*MP\\)|failed\\s+to\\s+attach|file\\s+size\\s+is\\s+limited|video\\s+size\\s+is\\s+limited|couldn['’]t\\s+(?:upload|attach)|unsupported\\s+file\\s+type|图片过大|文件过大|无法附加/i;
+        var bubble = '[class*=chat-user-bubble], [class*="group/msg"], [class*=hatch-chat-groupable-bubble]';
+        var roots = __composerRoots();
+        var scopes = [];
+        for (var r of roots) {
+            scopes.push(r);
+            if (r.parentElement && r.parentElement !== document.body) scopes.push(r.parentElement);
+        }
+        for (var sc of scopes) {
+            var nodes = sc.querySelectorAll('[role="alert"], [role="status"], p, span, div');
+            for (var el of nodes) {
+                if (el.closest(bubble)) continue;
+                if (el.children && el.children.length > 3) continue;
+                var t = (el.innerText || el.textContent || '').trim();
+                if (t && t.length <= 240 && rx.test(t)) return t;
+            }
+        }
+        return '';
+    })()"""
+
+    def _read_composer_alert(self) -> str:
+        try:
+            val = self.page.js(self._COMPOSER_ALERT_JS)
+        except Exception:
+            return ""
+        return val.strip() if isinstance(val, str) else ""
+
+    def _fit_images_to_inline_budget(
+        self, files: list[tuple[int, bytes, str]], upload_dir: str
+    ) -> tuple[list[tuple[int, bytes, str]], set[str]]:
+        """Pre-compress oversized image attachments so the batch fits Muse's 8 MiB inline cap."""
+        img_positions = [i for i, (_, _, mime) in enumerate(files) if mime.startswith("image/")]
+        extra_hashes: set[str] = set()
+        if not img_positions:
+            return files, extra_hashes
+        non_img_inline = sum(
+            len(data) for _, data, mime in files
+            if not mime.startswith("image/") and len(data) < 4 * _MIB
+        )
+        total_budget = max(4 * _MIB, MUSE_IMAGE_INLINE_BUDGET_BYTES - min(2 * _MIB, non_img_inline))
+        budgets = _allocate_inline_budgets([len(files[i][1]) for i in img_positions], total_budget)
+        out = list(files)
+        for img_idx, file_pos in enumerate(img_positions):
+            index, data, mime = out[file_pos]
+            limit = budgets[img_idx]
+            if len(data) <= limit:
+                continue
+            extra_hashes.add(hashlib.sha256(data).hexdigest())
+            compressed = _compress_image_to_budget(data, mime, limit, upload_dir, f"ref_{index}")
+            if compressed is not None:
+                new_data, new_mime = compressed
+                log.info(
+                    "参考图 #%d 超出 Muse 8 MiB 内联预算（%.2f MiB > %.2f MiB，%s），已预压缩为 JPEG（%.2f MiB）",
+                    index, len(data) / _MIB, limit / _MIB, mime, len(new_data) / _MIB,
+                )
+                out[file_pos] = (index, new_data, new_mime)
+        return out, extra_hashes
+
     def _set_input_files(self, paths: list[str]):
         """用 CDP 直接把磁盘文件交给上传控件（大视频不再经 base64 注入页面）。"""
         res = self.page.send("Runtime.evaluate", {
@@ -2636,6 +2787,8 @@ class MuseEngine:
         hashes = set()
         file_paths = []
         try:
+            files, pre_hashes = self._fit_images_to_inline_budget(files, upload_dir)
+            hashes.update(pre_hashes)
             for index, data, mime in files:
                 path = os.path.join(
                     upload_dir, f"reference_{index}{REFERENCE_MIME_EXT.get(mime, '.bin')}")
@@ -2666,6 +2819,14 @@ class MuseEngine:
                     attached_count = int(self.page.js(self._ATTACHED_COUNT_JS) or 0)
                     if attached_count >= expected:
                         break
+                    alert_text = self._read_composer_alert()
+                    if alert_text:
+                        time.sleep(0.5)
+                        attached_count = int(self.page.js(self._ATTACHED_COUNT_JS) or 0)
+                        if attached_count >= expected:
+                            break
+                        raise MuseAttachmentRejectedError(
+                            f"参考素材被 Muse 拒绝（{attached_count}/{len(file_paths)}）: {alert_text}")
                     if not retried and time.monotonic() >= retry_at:
                         retried = True
                         try:

@@ -52,7 +52,8 @@ from pydantic import model_validator, BaseModel, Field, SecretStr, field_validat
 from config import CFG
 from engine import (ESSENTIAL_COOKIES, MAX_REFERENCE_IMAGE_BYTES,
                     MAX_REFERENCE_IMAGES, MAX_REFERENCE_TOTAL_BYTES,
-                    REFERENCE_MIME_EXT, MuseAuthError, MuseEngine, MuseGenerationError,
+                    REFERENCE_MIME_EXT, MuseAttachmentRejectedError, MuseAuthError,
+                    MuseEngine, MuseGenerationError,
                     MuseModelRefusalError, RefImageSafetyError, reference_kind)
 from engine import MuseProxyError, MuseQuotaExhaustedError, MuseServiceBusyError, MuseSessionUnavailable
 import shutil
@@ -1410,7 +1411,7 @@ def _idle_account_count(kind: str | None = None) -> int:
 def _hedge_error(errors: list[BaseException]) -> BaseException:
     """Report the failure that tells the caller the most."""
     real = [e for e in errors if not isinstance(e, MuseCancelledError)] or errors
-    for kind in (MuseModelRefusalError, MuseQuotaExhaustedError, MuseServiceBusyError):
+    for kind in (MuseModelRefusalError, MuseAttachmentRejectedError, MuseQuotaExhaustedError, MuseServiceBusyError):
         for exc in real:
             if isinstance(exc, kind):
                 return exc
@@ -1529,7 +1530,7 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
             if cancelled():
                 raise MuseCancelledError("另一路并行生成已先出片，本路已取消")
             # Preserve the original failure, including a refusal at the deadline boundary.
-            if isinstance(last_exc, MuseModelRefusalError) or time.monotonic() >= deadline:
+            if isinstance(last_exc, (MuseModelRefusalError, MuseAttachmentRejectedError)) or time.monotonic() >= deadline:
                 if last_exc is not None:
                     break
                 raise MuseGenerationError("生成时限已到（不含排队时间），已停止等待")
@@ -1598,7 +1599,7 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 on_error(str(last_exc))
         # A retry that only ran out of time says less than the outage that caused it.
         if first_busy is not None and not isinstance(last_exc, (MuseServiceBusyError, MuseModelRefusalError,
-                                                                 MuseAuthError)):
+                                                                 MuseAttachmentRejectedError, MuseAuthError)):
             raise first_busy
         raise last_exc
     finally:
