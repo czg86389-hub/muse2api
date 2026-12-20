@@ -1762,6 +1762,9 @@ class MuseEngine:
                 else:
                     refusal_last, refusal_stable = refusal, 0
                 if refusal_stable >= 4 and elapsed > 8.0:
+                    if self._media_quota_exhausted(refusal_source or refusal):
+                        raise MuseQuotaExhaustedError(
+                            f"账号视频/媒体额度已耗尽: {self._clean_model_text(refusal_source or refusal)}")
                     raise MuseModelRefusalError(f"模型未生成媒体，仅返回文本: {refusal}")
             else:
                 refusal_last, refusal_stable = "", 0
@@ -1968,7 +1971,11 @@ class MuseEngine:
         r"返回了?限额|仍在耗尽周期|仍在同一额度周期|没有重复探额度|不再重复探额度|"
         r"(?:rolling\s*24[\s-]*h(?:our)?|daily|24[\s-]*h(?:our)?)\s*(?:video\s*)?(?:quota|limit|allowance|credits?)\s*(?:is\s*)?(?:exhausted|reached|used\s*up|exceeded|depleted)|"
         r"quota\s*(?:is\s*)?(?:exhausted|exceeded|reached|depleted|used\s*up)|"
-        r"out\s*of\s*(?:credits?|quota)|\blimit\s*reached\b)",
+        r"out\s*of\s*(?:credits?|quota)|\blimit\s*reached\b|"
+        r"weekly[^.\n]{0,40}(?:video|media|generation)[^.\n]{0,20}(?:limit|quota)|"
+        r"reached\s+(?:your\s+|the\s+)?[^.\n]{0,40}(?:limit|quota)|"
+        r"每周[^。！？!?\n]{0,20}(?:视频|媒体)[^。！？!?\n]{0,16}(?:上限|额度|次数)|"
+        r"(?:视频|媒体)[^。！？!?\n]{0,16}每周[^。！？!?\n]{0,16}(?:上限|额度|次数))",
         re.I,
     )
 
