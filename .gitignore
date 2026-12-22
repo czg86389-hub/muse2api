@@ -30,6 +30,7 @@ wheels/
 *.pem
 
 # Runtime & User Data
+.muse2api-key-*
 data/accounts.json
 data/tasks.json
 data/.installed_sha

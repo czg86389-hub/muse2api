@@ -38,6 +38,21 @@ Upload one product photo and get talking-head sales videos, story-style ad short
 ---
 
 
+## v1.6.18 升级事项
+
+- **视频回传（#98、#92、#95）**：先收到「正在生成」再出现视频卡片时，继续等待至原任务时限。封面、空卡片和文档预览不算成片；不因等待满 420 秒而重新提交。明确拒答、服务故障与额度不足仍分别报告。
+- **视频额度和调度（#92、#97）**：明确的周额度耗尽会暂停该号视频调度 6 小时，图片与聊天不受影响。这是本地复查间隔，不是 Muse 的恢复承诺。修复重启重复统计成片、无其他候选账号时重试卡住的问题。
+- **Docker 管理密钥（#94）**：旧容器的自动密钥可能只在容器内部。**重建前**请在受信任的管理终端从已登录面板或旧容器的 `/app/.env` 确认原密钥，在宿主机项目的 `.env` 设定相同的 `MUSE2API_KEY`，备份好数据卷再重建。不要在 Issue、截图或日志中公开密钥。
+- 只读检查、手动升级。浏览器扩展 1.0.3 和油猴脚本 1.1.2 不变。
+
+### 接入和诊断
+
+- **OpenClaw（#91）**：将 `muse-spark` 配为聊天模型不会自动注册本地工具。请在调用端分别接入下方媒体接口：图片用 `POST /v1/images/generations`；视频用 `POST /v1/videos`，保存返回的 `id`，再轮询 `GET /v1/videos/{id}`。只有完成后才取结果；不要在轮询时重复创建任务。对外接入请使用独立前置密钥。
+- **账号需要重新登录（#93）**：登录页只表明该会话需要重新验证，不能据此断言封号或判定限制范围。检查管理页的单号状态、备注、到期时间与视频冷却，先在官网核对账号，再更新对应 Cookie。失败记录与账号状态分开；备份后可通过 `DELETE /admin/tasks/{id}` 删除仍存在的单条已结束记录，已删除的记录无需再次清理。
+- **找不到聊天输入框（#96）**：检查页面是否加载完成，以及部署端的网络、代理连通性、工作区和登录状态。仅凭这一条错误无法确定 Cookie 过期或网络受限。
+
+**English:** Before recreating a pre-1.6.18 container, pin its existing key as `MUSE2API_KEY` in the host `.env` and back up the volume. New Docker-generated keys live in `/app/data/muse2api.key`. Explicit deployment keys take precedence. A weekly video limit pauses video scheduling for six hours before recheck; it is not a confirmed reset. For OpenClaw, configure the image and video endpoints separately from chat.
+
 ## v1.6.17 升级事项
 
 - **适配 Muse Video 2 / Muse Image 2（Meta 2026-12-16 发布）**：Muse 网页已经换成新一代模型，视频单段 **4–30 秒**（实测 20 秒、30 秒原样出片，720P / 24fps / 原生音画同步），网关时长范围同步放开到 4–30 秒（超出自动收紧到边界）；`/v1/models` 新增官方模型名 `muse-video-2.0` / `muse-image-2.0`（另有 `muse-video-2` / `muse-image-2` 别名），与 `muse-video` / `muse-image` 走同一条网页通道（网页由助手自动路由，没有可切换的旧模型）。
@@ -140,7 +155,7 @@ Extension 1.0.3 requires a manual reload in every browser profile. Update checks
    # 按需编辑 .env，建议修改 MUSE2API_KEY 为你自己的管理密钥
    ```
 
-   Docker Compose 会读取 `.env` 中的 `MUSE2API_KEY`，不会再被 Compose 文件中的示例值覆盖。
+   Docker Compose 优先采用宿主环境或 `.env` 明确指定的 `MUSE2API_KEY`，请在同一处修改后重建容器。留空则在数据卷 `/app/data/muse2api.key` 自动生成并保存（默认对应宿主机 `./data/muse2api.key`，仅文件所有者可读写），在服务器本地查看。轮换自动密钥后旧密钥立即失效；请保留数据卷，不要把数据目录公开。
 
 3. **启动容器**：
    ```bash
@@ -148,7 +163,7 @@ Extension 1.0.3 requires a manual reload in every browser profile. Update checks
    ```
 
 4. **访问管理面板**：
-   打开浏览器访问：`http://<你的服务器IP>:18610/admin?key=<你的MUSE2API_KEY>`
+   通过受信任的 HTTPS 地址或本机隧道打开 `/admin`，在面板粘贴密钥并保存。不要将密钥写入 URL。
 
 ---
 
@@ -632,7 +647,7 @@ python3 tools/build_admin.py --check
 
 <p align="center">
   <a href="https://github.com/czg86389-hub/muse2api/graphs/contributors">
-    <img src="web/contributors.svg" width="100%" alt="MUSE2API All 30 Contributors" />
+    <img src="web/contributors.svg" width="100%" alt="MUSE2API All 32 Contributors" />
   </a>
 </p>
 
@@ -664,6 +679,12 @@ python3 tools/build_admin.py --check
 - <img src="https://avatars.githubusercontent.com/u/3941038?s=48&v=4" width="20" height="20" align="absmiddle" alt="@breakplus" /> **[@breakplus](https://github.com/breakplus)** (Issue [#85](https://github.com/czg86389-hub/muse2api/issues/85)) —— 定位并提供助手后台检索/多阶段输出在 5 秒停顿后提前截断 `chat_stream` 的修复方案
 - <img src="https://avatars.githubusercontent.com/u/65352820?s=48&v=4" width="20" height="20" align="absmiddle" alt="@p369349074" /> **[@p369349074](https://github.com/p369349074)** (PR [#87](https://github.com/czg86389-hub/muse2api/pull/87), [#88](https://github.com/czg86389-hub/muse2api/pull/88)) —— 修复镜像托管部署同版本提交差异误报升级、公开更新检查误置登录态及粘贴 API Key 验真交互问题
 - <img src="https://avatars.githubusercontent.com/u/191546630?s=48&v=4" width="20" height="20" align="absmiddle" alt="@laolaoshiren" /> **[@laolaoshiren](https://github.com/laolaoshiren)** (PR [#89](https://github.com/czg86389-hub/muse2api/pull/89)) —— 贡献滚动 24h 视频额度耗尽检测、账号级动态冷却、24h 视频均衡选号与任务内无缝换号机制
+
+本次视频修复还参考了以下贡献（按功能选取，非整包合并）：
+
+- **[@EvanYan1024](https://github.com/EvanYan1024)**（[#92](https://github.com/czg86389-hub/muse2api/pull/92)）—— 视频进度消息、延迟卡片、按完成时间去重。
+- **[@puyujian](https://github.com/puyujian)**（[#95](https://github.com/czg86389-hub/muse2api/pull/95)）—— 区分生成中的消息、脚本文案及服务错误。
+- **[@blueslmj](https://github.com/blueslmj)**（[#97](https://github.com/czg86389-hub/muse2api/pull/97)）—— 每周视频生成上限的实际话术和识别思路。
 
 欢迎大家提交 PR 与 Issue，共同把项目打磨得更强更好用！
 

@@ -41,7 +41,7 @@ def load_waiter(path):
 
 
 def scenario(source, text, ready_at=25, timeout=90, later_text=None, stop_until=0, cover=False,
-             viewer=None, option_click="", wrapper=False):
+             viewer=None, option_click="", wrapper=False, card=None, tail=None):
     scope = load_waiter(source)
     clock = SimpleNamespace(now=0.0)
     def sleep(seconds):
@@ -50,7 +50,7 @@ def scenario(source, text, ready_at=25, timeout=90, later_text=None, stop_until=
     waiter = scope["Waiter"]()
     def state(_script):
         current = later_text[1] if later_text and clock.now >= later_text[0] else text
-        return json.dumps({"cnt": 1, "txt": current, "tail": current,
+        return json.dumps({"cnt": 1, "txt": current, "tail": current if tail is None else tail,
                            "stop": clock.now < stop_until, "path": "/thread/fixture"})
     waiter.page = SimpleNamespace(js=state)
     waiter._scroll_bottom = lambda: None
@@ -58,6 +58,8 @@ def scenario(source, text, ready_at=25, timeout=90, later_text=None, stop_until=
         if ready_at is not None and clock.now >= ready_at:
             return [{"tid": "hatch-chat-attachment-presentation-video", "src": "blob:result",
                      "vSrc": "blob:result", "hasVideo": True, "w": 720, "h": 1280}]
+        if card:
+            return [card]
         if cover:
             return [{"tid": "hatch-chat-attachment-presentation-video", "src": "blob:cover",
                      "vSrc": "", "hasVideo": False, "w": 720, "h": 1280,
@@ -140,6 +142,37 @@ def main():
         print(json.dumps(cases(sys.argv[2]), ensure_ascii=False, sort_keys=True))
         return
     source = ROOT / "engine.py"
+    # #98: the first assistant bubble can be a progress acknowledgement.
+    notices = [
+        "好的，正在按你的 brief 生成：16:9 横屏、严格 5 秒，橙色小猫在阳光明媚的草地上慢慢走动，纯文本全新生成、不参考任何历史图片。 生成完成后我会直接把成品视频发给你。",
+        "收到，正在生成这段 5 秒横屏视频。",
+        "正在生成，16:9 横屏、5 秒，橙色小猫在阳光明媚的草地上慢慢走动。生成好了我直接发给你。",
+        "已按纯文本全新生成启动，完成后交付。",
+        "I'm generating your video now.",
+    ]
+    for notice, delay in zip(notices, [100, 450, 120, 80, 300]):
+        v = scenario(source, notice, ready_at=delay, timeout=600, tail="上一轮：已达到上限")
+        assert v["outcome"] == "video" and v["elapsed"] >= delay, v
+    assert scenario(source, notices[0], ready_at=None)["outcome"] == "timeout"
+    placeholder = {"tid": "hatch-chat-attachment-presentation-video", "src": ""}
+    doc = {"tid": "hatch-chat-attachment-presentation-file", "src": "blob:brief"}
+    assert scenario(source, "请查看附件", card=placeholder)["outcome"] == "video"
+    assert scenario(source, "请查看附件", ready_at=None, card=placeholder)["outcome"] == "timeout"
+    for text, outcome in [
+        ("已按你的要求生成脚本，以下是分镜清单。", "MuseModelRefusalError"),
+        ("已开始生成视频，但服务暂时不可用。", "MuseServiceBusyError"),
+        ("已按要求生成视频，但未能提供视频。", "MuseModelRefusalError"),
+        ("需要我按这个方案生成视频吗？", "MuseModelRefusalError"),
+        ("Scheduled task: generating your video", "MuseModelRefusalError"),
+        ("视频生成失败。", "MuseModelRefusalError"),
+        ("Muse: You've reached your weekly video generation limit. Upgrade now to create more videos.", "MuseQuotaExhaustedError"),
+        ("本周视频生成次数已达到上限", "MuseQuotaExhaustedError"),
+    ]:
+        v = scenario(source, notices[0], later_text=(15, text), ready_at=None, card=doc)
+        assert v["outcome"] == outcome and 15 <= v["elapsed"] < 30, (text, v)
+        if outcome == "MuseQuotaExhaustedError":
+            assert "周额度" in v["error"], v
+    print("PASS: progress, 450s delivery, placeholder, document, weekly limit and later errors")
     result = cases(source)
     for name, item in result.items():
         if name.startswith(("cn_claim_", "cn_ready_", "cn_short_", "en_claim_", "en_ready_", "verified_report_")):

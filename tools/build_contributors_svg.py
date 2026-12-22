@@ -42,6 +42,8 @@ CONTRIBUTORS = [
     ("breakplus", 3941038),
     ("p369349074", 65352820),
     ("laolaoshiren", 191546630),
+    ("puyujian", 46592377),
+    ("blueslmj", 7278262),
 ]
 
 

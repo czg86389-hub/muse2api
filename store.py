@@ -281,7 +281,7 @@ class Store:
                 for a in self.accounts
             )
 
-    def record_video_success(self, aid: str):
+    def record_video_success(self, aid: str) -> int:
         with _LOCK:
             now = int(time.time())
             for a in self.accounts:
@@ -295,6 +295,7 @@ class Store:
                     a["video_timeout_streak"] = 0
                     break
             _write(self.cfg.accounts_file, self.accounts)
+            return now
 
     def mark_video_cooldown(self, aid: str, reason: str, mode: str = "quota") -> int:
         with _LOCK:
@@ -307,7 +308,10 @@ class Store:
                 a["video_timestamps"] = vts
                 rolling_wake = (min(vts) + self.VIDEO_WINDOW_SEC + self.VIDEO_QUOTA_BUFFER_SEC) if vts else 0
 
-                if mode == "quota":
+                if mode == "weekly":
+                    # Local recheck interval, not a prediction of the upstream reset.
+                    until = now + self.VIDEO_QUOTA_MAX_COOLDOWN
+                elif mode == "quota":
                     streak = int(a.get("video_quota_streak") or 0) + 1
                     a["video_quota_streak"] = streak
                     esc = (3600, 7200, 14400, 21600)[min(streak - 1, 3)]
@@ -331,7 +335,7 @@ class Store:
                 a["video_cooldown_until"] = int(until)
                 a["video_cooldown_reason"] = (reason or "")[:200]
                 wake_str = time.strftime("%H:%M", time.localtime(until))
-                tag = "额度冷却" if mode == "quota" else "超时冷却"
+                tag = {"weekly": "周额度暂停调度", "quota": "额度冷却"}.get(mode, "超时冷却")
                 a["ok"] = True
                 a["note"] = f"⏳ 视频{tag}至 {wake_str}（24h已出 {len(vts)} 条）: {(reason or '')[:140]}"
                 a["checked_at"] = now
@@ -363,7 +367,7 @@ class Store:
         with _LOCK:
             now = int(time.time())
             cutoff = now - self.VIDEO_WINDOW_SEC
-            by_acc_ok: dict[str, list[int]] = {}
+            by_acc_ok: dict[str, list[tuple[int, int]]] = {}
             by_acc_latest: dict[str, dict] = {}
             tasks_iter = self.tasks.values() if isinstance(self.tasks, dict) else (self.tasks or [])
             for t in tasks_iter:
@@ -372,28 +376,41 @@ class Store:
                 aid = t.get("account")
                 if not aid:
                     continue
-                ts = int(t.get("created_at") or 0)
+                created = int(t.get("created_at") or 0)
+                ts = int(t.get("video_completed_at") or t.get("updated_at") or created)
                 st = t.get("status")
                 if st == "completed" and ts > cutoff:
-                    by_acc_ok.setdefault(aid, []).append(ts)
+                    by_acc_ok.setdefault(aid, []).append((ts, created))
                 if st not in ("completed", "failed"):
                     continue
                 err_s = str(t.get("error") or "")
                 if st == "failed" and any(ign in err_s for ign in ("服务重启中断", "已取消", "另一路并行生成已先出片")):
                     continue
                 prev = by_acc_latest.get(aid)
-                if prev is None or ts > int(prev.get("created_at") or 0):
+                if prev is None or ts > int(prev.get("video_completed_at") or prev.get("updated_at") or prev.get("created_at") or 0):
                     by_acc_latest[aid] = t
 
             changed = False
             for a in self.accounts:
                 aid = a["id"]
                 existing = self._prune_video_ts(a, now)
-                merged = list(existing)
-                for ts in sorted(by_acc_ok.get(aid, [])):
-                    if not any(abs(ts - x) <= 5 for x in merged):
-                        merged.append(ts)
-                merged.sort()
+                # Match each success once. Older versions also seeded created_at.
+                # Preserve unrelated events and distinct jobs finishing the same second.
+                successes = sorted(by_acc_ok.get(aid, []))
+                merged = [end for end, _ in successes]
+                unmatched = list(existing)
+                for end in merged:
+                    if end in unmatched:
+                        unmatched.remove(end)
+                    else:
+                        # Pre-1.6.18 completion was recorded just before updated_at.
+                        near = next((v for v in reversed(unmatched) if end - 5 <= v < end), None)
+                        if near is not None:
+                            unmatched.remove(near)
+                for end, start in successes:
+                    if start < end - 5 and start in unmatched and start not in merged:
+                        unmatched.remove(start)
+                merged = sorted(merged + unmatched)
                 if merged != (a.get("video_timestamps") or []):
                     a["video_timestamps"] = merged
                     changed = True
@@ -405,12 +422,17 @@ class Store:
                     cur_until = int(a.get("video_cooldown_until") or 0)
                     err_txt = str(latest.get("error") or "")
                     if now - fts <= 6 * 3600 and fts > cleared_at and cur_until <= now:
-                        is_quota = any(k in err_txt for k in ("额度", "耗尽", "用完", "限额", "quota", "limit reached"))
+                        weekly = err_txt.startswith("视频周额度已耗尽")
+                        is_quota = weekly or any(k in err_txt for k in (
+                            "账号视频/媒体额度已耗尽", "额度已耗尽", "额度已用完", "额度已用尽",
+                            "quota is exhausted", "daily video limit reached"))
                         is_hi_timeout = ("等待生成超时" in err_txt and len(merged) >= self.VIDEO_TIMEOUT_HIGH_USAGE)
                         if is_quota or is_hi_timeout:
                             rolling_wake = (min(merged) + self.VIDEO_WINDOW_SEC + self.VIDEO_QUOTA_BUFFER_SEC) if merged else 0
                             until = max(now + self.VIDEO_QUOTA_MIN_COOLDOWN,
                                         min(rolling_wake, now + self.VIDEO_QUOTA_MAX_COOLDOWN)) if rolling_wake > now else (fts + 2 * 3600)
+                            if weekly:
+                                until = fts + self.VIDEO_QUOTA_MAX_COOLDOWN
                             if until > now:
                                 a["video_cooldown_until"] = int(until)
                                 a["video_cooldown_reason"] = err_txt[:200]

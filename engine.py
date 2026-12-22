@@ -250,7 +250,7 @@ class MuseServiceBusyError(MuseGenerationError):
 
 
 class MuseQuotaExhaustedError(MuseGenerationError):
-    """This account's rolling 24h video/media quota is exhausted; cool it down and fail over."""
+    """Muse reported an exhausted media quota. The reset time may be unknown."""
 
 
 class RefImageSafetyError(MuseGenerationError):
@@ -1199,7 +1199,7 @@ class MuseEngine:
             raise MuseGenerationError("页面网关连接超时 (Connecting...)，正在自动切换账号")
         # Distinguish an expired session from a page that never became ready.
         if re.search(r"log in|sign in|create an account|登录|use another account", body):
-            raise MuseAuthError("会话已被 muse.ai 登出（可能被其它登录挤掉或触发风控），"
+            raise MuseAuthError("此账号的 Muse 页面要求重新登录，无法据此判断是否受限；"
                                 "请用浏览器扩展重新导入 cookie")
         raise MuseGenerationError("muse.ai 页面加载超时（未出现聊天输入框），请检查服务器网络后重试；未确认会话失效")
 
@@ -1376,13 +1376,14 @@ class MuseEngine:
         "  if(!el || seen.has(el)) return;"
         "  seen.add(el);"
         "  if(el.closest('form, [class*=chat-user-bubble], [class*=\"group/msg\"]')) return;"
+        "  if(el.closest('[data-testid*=presentation-file]')) return;"
         "  var v = el.querySelector('video') || (el.tagName === 'VIDEO' ? el : null);"
         "  var img = el.querySelector('img') || (el.tagName === 'IMG' ? el : null);"
         "  var isVid = (tid || '').includes('video') || !!v;"
         "  var primary = isVid ? (v || img) : (img || v);"
         "  var src = primary ? (primary.currentSrc || primary.src || '') : '';"
         "  var wrap = el.querySelector('[data-hatch-video-wrapper]');"
-        "  if(src && !seen.has(src)){"
+        "  if((src && !seen.has(src)) || (!src && isVid && tid)){"
         "    seen.add(src);"
         "    list.push({"
         "      tid: tid || el.getAttribute('data-testid') || (isVid ? 'video' : 'image'),"
@@ -1487,7 +1488,7 @@ class MuseEngine:
             "return JSON.stringify({x:Math.round(r.left+r.width/2),"
             "y:Math.round(r.top+r.height/2)});})()")
         if not rect:
-            raise MuseGenerationError("找不到聊天输入框")
+            raise MuseGenerationError("找不到聊天输入框；请检查页面加载、服务器网络和账号代理，未确认会话失效")
         c = json.loads(rect)
         for t in ("mousePressed", "mouseReleased"):
             self.page.send("Input.dispatchMouseEvent",
@@ -1614,12 +1615,21 @@ class MuseEngine:
             atts = self.attachments()
             # 严格按期望类型挑选附件，绝不接受跨模态兜底（如将视频请求降级为图片封面）
             matching_atts = []
+            pending_card = False
             for a in atts:
                 tid = (a.get("tid") or "").lower()
                 has_video = bool(a.get("hasVideo"))
                 src = a.get("src") or ""
                 v_src = a.get("vSrc") or ""
+                if "presentation-file" in tid or tid.endswith("-file"):
+                    continue
                 if expect == "video":
+                    # A new placeholder protects slow renders from text-only failure.
+                    # It must never count as a playable result.
+                    if ("video" in tid or a.get("videoWrapper")) and (
+                            (src and src not in baseline_sources) or
+                            (not src and len(atts) > base_att_cnt)):
+                        pending_card = True
                     # tid 含 "video" 不足以命中：muse 会先把 data-testid 标成
                     # ...-presentation-video，此时 <video> 可能尚未挂上，_ATT_JS 的
                     # primary = v || img 会退回封面 img，src/w/h 全是静帧。
@@ -1633,7 +1643,8 @@ class MuseEngine:
                         or bool(a.get("videoWrapper"))
                     )
                 else:
-                    is_match = ("image" in tid) or (not has_video and not src.endswith((".mp4", ".webm", ".mov")))
+                    is_match = bool(src) and "video" not in tid and not a.get("videoWrapper") and (
+                        ("image" in tid) or (not has_video and not src.endswith((".mp4", ".webm", ".mov"))))
                 if is_match:
                     matching_atts.append(a)
 
@@ -1665,7 +1676,7 @@ class MuseEngine:
                     # 聊天里只有封面：点开查看器取真正的 <video> 源，绝不拿封面冒充成品。
                     viewer_retry_at = time.time() + 20.0
                     resolved = self._open_video_viewer(src)
-                    if resolved:
+                    if resolved and resolved.get("src") and resolved["src"] not in baseline_sources:
                         found = dict(att)
                         found.update({"vSrc": resolved["src"], "w": resolved["w"],
                                       "h": resolved["h"], "viewer": True})
@@ -1679,14 +1690,15 @@ class MuseEngine:
                 st_raw = self.page.js("""(function(){
                     var bs=[].slice.call(document.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]'))
                         .filter(function(b){return /hatch-agent-bubble-bg/.test(b.className||'');});
-                    var lastTxt = bs.length ? (bs[bs.length-1].innerText||'').trim() : '';
+                    var turn = bs.slice(%d).map(function(b){return (b.innerText||'').trim();});
+                    var lastTxt = turn.filter(Boolean).pop() || '';
                     var hasStop = !!(document.querySelector('[data-testid="hatch-composer-stop-button"]')
                         || document.querySelector('button[aria-label*="Stop" i]')
                         || document.querySelector('button[aria-label*="停止"]'));
                     var tail = document.body ? (document.body.innerText||'').slice(-1200) : '';
                     return JSON.stringify({cnt: bs.length, txt: lastTxt, stop: hasStop, tail: tail,
                         path: location.pathname || '', href: location.href || ''});
-                })()""")
+                })()""" % max(0, int(base_agent_cnt)))
                 st = json.loads(st_raw) if st_raw else {}
             except Exception:
                 st = {}
@@ -1723,8 +1735,6 @@ class MuseEngine:
                 elif unsent and elapsed > 60.0:
                     raise MuseGenerationError("提示词没有发出去（%s 仍在输入框里），终止等待并换号重试" % unsent)
 
-            if re.search(r"额度不足|积分不足|out of credits|达到上限|token limit", tail, re.I):
-                raise MuseQuotaExhaustedError("账号额度不足")
             # A Stop button is also shown for messages never acknowledged by the gateway.
             if elapsed > 30.0 and cur_cnt == base_agent_cnt and re.search(
                     r"Still sending|Delivery not confirmed|正在发送|未确认送达", tail, re.I):
@@ -1735,7 +1745,7 @@ class MuseEngine:
             # （「等 Muse 通道可用再生成…」/「仅本次改用内置通道生成…」），不点就永远等不到附件。
             # 视频任务里自动点「内置通道」，点了之后继续等真正的视频。
             if (expect == "video" and option_clicks < 3 and cur_cnt > base_agent_cnt
-                    and cur_txt and not has_stop and len(atts) <= base_att_cnt
+                    and cur_txt and not has_stop and not pending_card and len(atts) <= base_att_cnt
                     and not self._media_quota_exhausted(cur_txt)):
                 if cur_txt == option_txt:
                     option_stable += 1
@@ -1756,7 +1766,7 @@ class MuseEngine:
             refusal_source = cur_txt if cur_cnt > base_agent_cnt else (
                 tail if seen_stop and not has_stop and elapsed > 20.0 else "")
             refusal = self._media_refusal_text(refusal_source, expect)
-            if refusal and not has_stop and len(atts) <= base_att_cnt:
+            if refusal and not has_stop and (cur_cnt > base_agent_cnt or len(atts) <= base_att_cnt):
                 if refusal == refusal_last:
                     refusal_stable += 1
                 else:
@@ -1766,7 +1776,7 @@ class MuseEngine:
             else:
                 refusal_last, refusal_stable = "", 0
 
-            if cur_cnt > base_agent_cnt and cur_txt and not has_stop and len(atts) <= base_att_cnt:
+            if cur_cnt > base_agent_cnt and cur_txt and not has_stop:
                 # Fast-fail when Muse explicitly says this account's rolling quota is exhausted
                 # (including "额度恢复后自动生成" which would otherwise stall 600s).
                 if self._media_quota_exhausted(cur_txt):
@@ -1776,12 +1786,16 @@ class MuseEngine:
                         quota_last, quota_stable = cur_txt, 0
                     if quota_stable >= 3 and elapsed > 5.0:
                         clean = self._clean_model_text(cur_txt)
+                        if self._QUOTA_EXHAUSTED_WEEKLY_RE.search(cur_txt):
+                            raise MuseQuotaExhaustedError(f"视频周额度已耗尽（恢复时间未知）: {clean}")
                         raise MuseQuotaExhaustedError(f"账号视频/媒体额度已耗尽: {clean}")
                 else:
                     quota_last, quota_stable = "", 0
 
                 # Media-status text can precede a real attachment; do not fail on it.
-                is_media_report = self._media_status_pending(cur_txt)
+                is_media_report = self._media_status_pending(cur_txt) or (
+                    pending_card and not self._media_service_busy(cur_txt)
+                    and not re.search(r"失败|无法|不能|不支持|未能|failed|unable|cannot", cur_txt, re.I))
                 if not is_media_report:
                     if cur_txt == last_txt:
                         txt_stable += 1
@@ -1960,6 +1974,17 @@ class MuseEngine:
         clean = re.sub(r"\s+", " ", text or "").strip()
         return clean[:limit]
 
+    # Require an actual exhaustion statement; a weekly allowance or a reset notice isn't one.
+    _QUOTA_EXHAUSTED_WEEKLY_RE = re.compile(
+        r"\b(?:you(?:['’]ve| have)?|we(?:['’]ve| have)?)\s+(?:already\s+)?(?:reached|exceeded|used up)\s+"
+        r"(?:your |the |our )?(?:weekly|7[- ]day) (?:video|media)(?: generation)? (?:limit|quota)\b|"
+        r"\b(?:weekly|7[- ]day) (?:video|media)(?: generation)? (?:limit|quota)\s+"
+        r"(?:(?:is|has been)\s+)?(?:exhausted|reached|exceeded|used up|depleted)\b|"
+        r"(?:本周|每周|(?:过去|最近|滚动)?\s*7\s*天)(?:的)?(?:视频|媒体)(?:生成)?(?:次数|额度|配额|限额)?"
+        r"(?:已(?:经)?(?:耗尽|用完|用尽|达(?:到)?(?:了)?上限)|耗尽|用尽)|"
+        r"已(?:经)?达(?:到)?(?:了)?(?:本周|每周|滚动\s*7\s*天)(?:的)?(?:视频|媒体)(?:生成)?(?:次数|额度)?(?:上限|限额)",
+        re.I,
+    )
     _QUOTA_EXHAUSTED_RE = re.compile(
         r"(?:滚动\s*24\s*小时[^。！？!?\n]{0,40}(?:已耗尽|耗尽|已用完|用完|用尽|达到上限|上限|已满|不足|限额|耗尽周期|同一额度周期|没法|无法|不能|没能|恢复后)|"
         r"(?:视频|内置视频|图片|媒体|生成)?(?:通道|额度|配额|限额|积分)[^。！？!?\n]{0,24}(?:已耗尽|已用完|用尽|达到上限|已满|不足|仍在耗尽周期)|"
@@ -1968,22 +1993,31 @@ class MuseEngine:
         r"返回了?限额|仍在耗尽周期|仍在同一额度周期|没有重复探额度|不再重复探额度|"
         r"(?:rolling\s*24[\s-]*h(?:our)?|daily|24[\s-]*h(?:our)?)\s*(?:video\s*)?(?:quota|limit|allowance|credits?)\s*(?:is\s*)?(?:exhausted|reached|used\s*up|exceeded|depleted)|"
         r"quota\s*(?:is\s*)?(?:exhausted|exceeded|reached|depleted|used\s*up)|"
-        r"out\s*of\s*(?:credits?|quota)|\blimit\s*reached\b)",
+        r"out\s*of\s*(?:credits?|quota)|\btoken limit (?:reached|exceeded)\b)",
         re.I,
     )
 
     @classmethod
     def _media_quota_exhausted(cls, text: str) -> bool:
         clean = cls._clean_model_text(text, limit=2000)
-        return bool(clean and cls._QUOTA_EXHAUSTED_RE.search(clean))
+        if not clean or clean.endswith(("?", "？")) or re.search(
+                r"(?:尚未|仍未|没有|未)(?:达|用完|耗尽)|(?:额度|配额)(?:已经?)?恢复(?!后)|(?:额度|配额)(?:还|仍)?(?:剩余?|可用)|"
+                r"\b(?:not|never|haven['’]t|hasn['’]t)\s+(?:yet\s+)?(?:reached|exhausted|exceeded|used up)\b|"
+                r"\b(?:limit|quota)\s+(?:has\s+)?(?:reset|recovered|been restored)\b", clean, re.I):
+            return False
+        return bool(cls._QUOTA_EXHAUSTED_WEEKLY_RE.search(clean) or cls._QUOTA_EXHAUSTED_RE.search(clean))
 
     @classmethod
     def _media_status_pending(cls, text: str) -> bool:
         """A success claim can precede an attachment; it is never delivery proof."""
-        if cls._media_quota_exhausted(text):
+        if not text or cls._media_quota_exhausted(text) or cls._media_service_busy(text):
             return False
         if re.search(
-                r"(?:未|没(?:有)?|无法|不能|未能)[^。！？!?\n]{0,16}(?:生成|制作|提供|完成)|"
+                r"[?？]\s*$|(?:生成|撰写|制作)(?:了)?(?:视频|图片|图像)?(?:提示词|文案|脚本|清单|计划|标题)|"
+                r"\b(?:generating|creating)\s+(?:(?:a|the|your|video|image)\s+){0,3}(?:prompt|script|plan|outline)\b|"
+                r"(?:scheduled\s+task|定时任务|自动重试|this message couldn['’]t be displayed)|"
+                r"(?:不支持|不允许|未获授权|违规|not allowed|not supported|refused)|"
+                r"(?:未|没(?:有)?|无法|不能|未能)[^。！？!?\n]{0,16}(?:生成|制作|提供|完成|交付)|"
                 r"(?:生成|制作|渲染|处理)[^。！？!?\n]{0,12}(?:失败|未成功)|"
                 r"\b(?:not|never|hasn['’]t|wasn['’]t|isn['’]t)\s+(?:(?:be|been|successfully)\s+){0,3}"
                 r"(?:generated|created|completed|ready)|"
@@ -1995,6 +2029,12 @@ class MuseEngine:
                 text, re.I):
             return False
         return bool(re.search(
+            r"(?:正在|已开始|开始为你|已按|按(?:照)?\s*brief)[^。！？!?\n]{0,54}(?:生成|渲染|制作)|"
+            r"^(?:收到[，,。]\s*)?(?:视频|影片|短片|图片|图像)?(?:生成|渲染)中(?:[，,。.!！…\s]|$)|"
+            r"(?:生成|渲染)(?:完成|好)?后[^。！？!?\n]{0,30}(?:交付|发给你|发送给你|返回成品)|"
+            r"(?:视频|影片|图片|成品)(?:文件)?已(?:经)?(?:保存|附上)|"
+            r"\b(?:generating|creating|rendering)\b[^.\n]{0,40}\b(?:video|image|clip|picture)\b|"
+            r"\b(?:video|image|clip) (?:generation |rendering )?(?:has started|is underway|is in progress|is being rendered|has been saved)\b|"
             r"\.(?:webp|png|jpe?g|mp4|webm)|imagine_media|deliverable|"
             r"generated\s+.*image|verified\s+generated|artifact|"
             r"(?:^|[。.!！\n])\s*我?已经?按照?[^，,。.!！？?；;\n]{1,48}(?:作为|用作)"
@@ -2014,7 +2054,7 @@ class MuseEngine:
     _SERVICE_BUSY_RE = re.compile(
         r"(?:\b50[234]\b|过载|超载|繁忙|拥挤|"
         r"(?:服务|接口|后端|那边)[^。！？!?\n]{0,12}(?:暂时)?(?:不可用|无法使用|出错|返回(?:了)?(?:错误|不可用))|"
-        r"暂时不可用|暂不可用|"
+        r"暂时不可用|暂不可用|服务端失败|返回了?服务器错误|"
         r"\boverload(?:ed)?\b|\btemporarily unavailable\b|\bservice unavailable\b|"
         r"\b(?:service|server|backend)\b[^.\n]{0,40}\b(?:unavailable|down|busy|error)\b)",
         re.I)

@@ -40,6 +40,12 @@ with tempfile.TemporaryDirectory() as home:
         "",
     ):
         assert not is_quota(text), f"false positive on non-quota text: {text}"
+    for text in ("You have not reached your weekly video generation limit.",
+                 "Your weekly video generation limit resets on Monday.",
+                 "You have reached your file size limit.", "File size limit reached.",
+                 "每周视频额度还剩 3 次。", "每周视频生成额度尚未达到上限",
+                 "本周视频额度已恢复，可以继续生成。", "本周视频生成次数已达到上限？"):
+        assert not is_quota(text), text
     print("PASS: rolling 24h quota exhaustion replies are classified cleanly")
 
     # 2. Load balancing by lowest 24h video count & video-only cooldown isolation.
@@ -156,4 +162,24 @@ with tempfile.TemporaryDirectory() as home:
     assert app.store.is_video_cooling(a1_obj), "restart-interrupted task must not mask prior quota failure"
     print("PASS: startup seeding ignores restart interruptions and restores rolling cooldown")
 
+    start, end = now - 500, now - 300
+    a1_obj["video_timestamps"] = [start, end - 1, now - 20]
+    app.store.tasks = {"a": dict(kind="video", account=a1["id"], status="completed",
+                                created_at=start, updated_at=end)}
+    for _ in range(2):
+        app.store.seed_video_history_from_tasks()
+        assert a1_obj["video_timestamps"] == [end, now - 20]
+    app.store.tasks["b"] = dict(app.store.tasks["a"], created_at=start+1, video_completed_at=end)
+    for _ in range(2):
+        app.store.seed_video_history_from_tasks()
+        assert a1_obj["video_timestamps"] == [end, end, now - 20]
+    app.store.clear_video_cooldown(a1["id"])
+    reason = "视频周额度已耗尽（恢复时间未知）"
+    with patch.object(app.engine, "reset_thread"):
+        app._record_generation_failure(a1_obj, app.MuseQuotaExhaustedError(reason), "video")
+    assert 21595 <= a1_obj["video_cooldown_until"] - time.time() <= 21601
+    assert a1_obj["ok"] and "周额度" in a1_obj["note"]
+    assert app.store.pick_account(preferred_id=a1["id"], rotate=False, kind="image", record_use=False)["id"] == a1["id"]
+    assert app.store.pick_account(kind="video", record_use=False) is None
+    print("PASS: repeated startup de-duplication, same-second jobs and weekly video-only pause")
 print("ALL VIDEO ROLLING COOLDOWN TESTS PASSED!")
