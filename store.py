@@ -492,9 +492,20 @@ class Store:
             if changed:
                 _write(self.cfg.accounts_file, self.accounts)
 
+    @staticmethod
+    def _account_proxy_key(acc: dict) -> str:
+        pr = acc.get("proxy")
+        if isinstance(pr, dict):
+            srv = str(pr.get("server") or pr.get("url") or "").strip().lower()
+            return srv or "__direct__"
+        if isinstance(pr, str) and pr.strip():
+            return pr.strip().lower()
+        return "__direct__"
+
     def pick_account(self, preferred_id: str | None = None, rotate: bool = True,
                      force_rotate: bool = False, exclude_id: str | None = None,
                      exclude_ids: set[str] | list[str] | None = None,
+                     avoid_proxies: set[str] | list[str] | None = None,
                      record_use: bool = True, kind: str | None = None) -> dict | None:
         """选择可用账号：视频任务自动跳过处于 24h 额度冷却的账号，并优先按 24h 已出片数最少均摊负载。
         exclude_ids: 需要排除的账号 ID 集合（例如正在被其他并发线程占用或本次已尝试失败的账号）。"""
@@ -535,14 +546,20 @@ class Store:
                 healthy = [a for a in live if a.get("ok") is not False]
                 candidates = healthy if healthy else live
 
+            avoid_p = set(avoid_proxies or ())
             if is_video:
                 candidates.sort(key=lambda a: (
+                    1 if (avoid_p and self._account_proxy_key(a) in avoid_p) else 0,
                     len(self._prune_video_ts(a, now)),
                     a.get("last_used") or 0.0,
                     a.get("use_count") or 0,
                 ))
             else:
-                candidates.sort(key=lambda a: (a.get("last_used") or 0.0, a.get("use_count") or 0))
+                candidates.sort(key=lambda a: (
+                    1 if (avoid_p and self._account_proxy_key(a) in avoid_p) else 0,
+                    a.get("last_used") or 0.0,
+                    a.get("use_count") or 0,
+                ))
 
             acc = candidates[0]
             self._sticky_id = acc["id"]

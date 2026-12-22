@@ -236,6 +236,10 @@ class MuseProxyError(MuseGenerationError):
     """The account's configured proxy failed; this is not Cookie invalidation."""
 
 
+class MuseDeliveryError(MuseGenerationError):
+    """The prompt was not acknowledged by Muse's gateway (Still sending / Delivery not confirmed)."""
+
+
 class MuseSessionUnavailable(MuseGenerationError):
     """/api/session returned 200 without an assigned workspace.
 
@@ -1688,6 +1692,7 @@ class MuseEngine:
         t_start = time.time()
         stable_src, stable_n = "", 0
         last_txt, txt_stable = "", 0
+        claim_txt, claim_since = "", 0.0
         refusal_last, refusal_stable = "", 0
         quota_last, quota_stable = "", 0
         seen_stop = False
@@ -1834,7 +1839,7 @@ class MuseEngine:
             # A Stop button is also shown for messages never acknowledged by the gateway.
             if elapsed > 30.0 and cur_cnt == base_agent_cnt and re.search(
                     r"Still sending|Delivery not confirmed|正在发送|未确认送达", tail, re.I):
-                raise MuseGenerationError(
+                raise MuseDeliveryError(
                     "提示词未成功送达后端（Still sending / Delivery not confirmed），终止等待并重试")
 
             # 新版 muse 在会话没有 MuseGate 视频连接时，助手会只回一段文字并给出选项
@@ -1854,6 +1859,7 @@ class MuseEngine:
                         option_clicks += 1
                         option_txt, option_stable = "", 0
                         last_txt, txt_stable = "", 0
+                        claim_txt, claim_since = "", 0.0
                         refusal_last, refusal_stable = "", 0
                         log.info("【视频通道】助手只回了文字并给出通道选项，已自动点击: %s", clicked)
             else:
@@ -1887,26 +1893,42 @@ class MuseEngine:
                     quota_last, quota_stable = "", 0
 
                 # Media-status text can precede a real attachment; do not fail on it.
-                is_media_report = self._media_status_pending(cur_txt)
-                if not is_media_report:
-                    if cur_txt == last_txt:
-                        txt_stable += 1
-                    else:
-                        last_txt, txt_stable = cur_txt, 0
-                    if txt_stable >= 15 and elapsed > 8.0:
-                        clean = self._clean_model_text(cur_txt)
-                        if self._media_quota_exhausted(cur_txt):
-                            raise MuseQuotaExhaustedError(f"账号视频/媒体额度已耗尽: {clean}")
-                        if self._media_service_busy(cur_txt):
-                            raise MuseServiceBusyError(
-                                f"Muse 媒体服务暂时不可用（上游过载/503），本次未生成媒体: {clean}")
-                        raise MuseModelRefusalError(
-                            f"模型未生成媒体，仅返回文本: {clean}")
-                else:
+                # Completion claims ("成品好了"/"视频已生成") get a bounded grace window
+                # (still polled every 0.6s) so late cards mount immediately while genuinely
+                # missing attachments fail over cleanly to another account instead of hanging.
+                if self._media_completion_claim(cur_txt):
                     txt_stable = 0
+                    if cur_txt == claim_txt:
+                        if claim_since and time.time() - claim_since >= self._COMPLETION_CLAIM_GRACE_SEC:
+                            clean = self._clean_model_text(cur_txt)
+                            raise MuseGenerationError(
+                                f"模型宣称成品已生成但超过 {int(self._COMPLETION_CLAIM_GRACE_SEC)} 秒未出现媒体附件，终止等待并重试: {clean}"
+                            )
+                    else:
+                        claim_txt, claim_since = cur_txt, time.time()
+                else:
+                    claim_txt, claim_since = "", 0.0
+                    is_media_report = self._media_status_pending(cur_txt)
+                    if not is_media_report:
+                        if cur_txt == last_txt:
+                            txt_stable += 1
+                        else:
+                            last_txt, txt_stable = cur_txt, 0
+                        if txt_stable >= 15 and elapsed > 8.0:
+                            clean = self._clean_model_text(cur_txt)
+                            if self._media_quota_exhausted(cur_txt):
+                                raise MuseQuotaExhaustedError(f"账号视频/媒体额度已耗尽: {clean}")
+                            if self._media_service_busy(cur_txt):
+                                raise MuseServiceBusyError(
+                                    f"Muse 媒体服务暂时不可用（上游过载/503），本次未生成媒体: {clean}")
+                            raise MuseModelRefusalError(
+                                f"模型未生成媒体，仅返回文本: {clean}")
+                    else:
+                        txt_stable = 0
             else:
                 txt_stable = 0
                 quota_last, quota_stable = "", 0
+                claim_txt, claim_since = "", 0.0
 
             # Muse accepted the click but never created a thread. Requiring a completed
             # Stop-button lifecycle, an idle page, no messages/attachments and /thread/new
@@ -2121,37 +2143,60 @@ class MuseEngine:
             return False
         return bool(cls._MEDIA_PROGRESS_RE.search(clean))
 
+    _COMPLETION_CLAIM_GRACE_SEC = 30.0
+    _MEDIA_NEGATED_RE = re.compile(
+        r"(?:未|没(?:有)?|无法|不能|未能)[^。！？!?\n]{0,16}(?:生成|制作|提供|完成)|"
+        r"(?:生成|制作|渲染|处理)[^。！？!?\n]{0,12}(?:失败|未成功)|"
+        r"\b(?:not|never|hasn['’]t|wasn['’]t|isn['’]t)\s+(?:(?:be|been|successfully)\s+){0,3}"
+        r"(?:generated|created|completed|ready)|"
+        r"\b(?:no|without)\s+(?:video|clip|image|picture|animation)\b"
+        r"[^.\n]{0,60}\b(?:generated|created|ready)|"
+        r"\b(?:failed|cannot|can['’]t|could not|couldn['’]t|unable to)\b"
+        r"[^.\n]{0,60}\b(?:generat(?:e|ed|ing)|creat(?:e|ed|ing)|render|provide|video|image)\b|"
+        r"\b(?:video|image|render|upload)\b[^.\n]{0,32}\bfailed\b",
+        re.I,
+    )
+    _MEDIA_FUTURE_TENSE_RE = re.compile(
+        r"\b(?:when|once|after|until)\s+(?:it(?:'s|’s|\s+is)?\s+)?"
+        r"(?:done|complete|completed|finished|ready)\b|"
+        r"(?:生成|渲染|制作)(?:完成|好|结束)(?:后|之后)",
+        re.I,
+    )
+    _MEDIA_COMPLETION_CLAIM_RE = re.compile(
+        r"\.(?:webp|png|jpe?g|mp4|webm)|imagine_media|deliverable|"
+        r"generated\s+.*image|verified\s+generated|artifact|"
+        r"(?:^|[。.!！\n])\s*我?已经?按照?[^，,。.!！？?；;\n]{1,48}(?:作为|用作)"
+        r"(?:第一帧|首帧)(?:参考图)?生成了?(?:视频)?(?=\s*(?:[，,。.!！；;]|$))|"
+        r"(?:^|[。.!！\n\s])(?:成品好了|成片好了|成品已出|成片已出|"
+        r"成品已(?:经)?(?:生成|完成|就绪)|成片已(?:经)?(?:生成|完成|就绪)|"
+        r"已(?:经)?(?:成功)?生成|生成好了|生成完毕|已完成|做好了)(?:[：:，,。！!\s]|$)|"
+        r"(?:视频|影片|短片|图片|图像)[^。！？!?\n]{0,40}"
+        r"(?:已(?:经)?(?:成功)?生成|生成(?:成功|好了|完毕|完成(?!后|之后))|已(?:经)?完成(?!后|之后)|做好了)|"
+        r"(?:已(?:经)?(?:成功)?生成|生成好了|生成完毕|已完成(?!后|之后)|做好了)"
+        r"[^。！？!?\n]{0,32}(?:视频|影片|短片|图片|图像)|"
+        r"\b(?:video|clip|image|picture|animation)\b[^.\n]{0,60}"
+        r"\b(?:generated|created|rendered|completed|ready)\b|"
+        r"\b(?:generated|created|rendered|completed)\b[^.\n]{0,32}"
+        r"\b(?:video|clip|image|picture|animation)\b",
+        re.I,
+    )
+
+    @classmethod
+    def _media_completion_claim(cls, text: str) -> bool:
+        """True when the reply claims the deliverable is already finished (not just in progress)."""
+        if not text or cls._media_quota_exhausted(text) or cls._MEDIA_NEGATED_RE.search(text):
+            return False
+        stripped = cls._MEDIA_FUTURE_TENSE_RE.sub("", text)
+        return bool(cls._MEDIA_COMPLETION_CLAIM_RE.search(stripped))
+
     @classmethod
     def _media_status_pending(cls, text: str) -> bool:
         """A success claim or start-status note can precede an attachment; neither is delivery proof."""
         if cls._media_quota_exhausted(text):
             return False
-        if re.search(
-                r"(?:未|没(?:有)?|无法|不能|未能)[^。！？!?\n]{0,16}(?:生成|制作|提供|完成)|"
-                r"(?:生成|制作|渲染|处理)[^。！？!?\n]{0,12}(?:失败|未成功)|"
-                r"\b(?:not|never|hasn['’]t|wasn['’]t|isn['’]t)\s+(?:(?:be|been|successfully)\s+){0,3}"
-                r"(?:generated|created|completed|ready)|"
-                r"\b(?:no|without)\s+(?:video|clip|image|picture|animation)\b"
-                r"[^.\n]{0,60}\b(?:generated|created|ready)|"
-                r"\b(?:failed|cannot|can['’]t|could not|couldn['’]t|unable to)\b"
-                r"[^.\n]{0,60}\b(?:generat(?:e|ed|ing)|creat(?:e|ed|ing)|render|provide|video|image)\b|"
-                r"\b(?:video|image|render|upload)\b[^.\n]{0,32}\bfailed\b",
-                text, re.I):
+        if cls._MEDIA_NEGATED_RE.search(text):
             return False
-        return cls._media_progress_pending(text) or bool(re.search(
-            r"\.(?:webp|png|jpe?g|mp4|webm)|imagine_media|deliverable|"
-            r"generated\s+.*image|verified\s+generated|artifact|"
-            r"(?:^|[。.!！\n])\s*我?已经?按照?[^，,。.!！？?；;\n]{1,48}(?:作为|用作)"
-            r"(?:第一帧|首帧)(?:参考图)?生成了?(?:视频)?(?=\s*(?:[，,。.!！；;]|$))|"
-            r"^(?:已(?:经)?(?:成功)?生成|生成好了|生成完毕|已完成|做好了)(?:[，。！\s]|$)|"
-            r"(?:视频|影片|短片|图片|图像)[^。！？!?\n]{0,40}"
-            r"(?:已(?:经)?(?:成功)?生成|生成(?:成功|好了|完毕|完成)|已(?:经)?完成|做好了)|"
-            r"(?:已(?:经)?(?:成功)?生成|生成好了|生成完毕|已完成|做好了)"
-            r"[^。！？!?\n]{0,32}(?:视频|影片|短片|图片|图像)|"
-            r"\b(?:video|clip|image|picture|animation)\b[^.\n]{0,60}"
-            r"\b(?:generated|created|rendered|completed|ready)\b|"
-            r"\b(?:generated|created|rendered|completed)\b[^.\n]{0,32}"
-            r"\b(?:video|clip|image|picture|animation)\b", text, re.I))
+        return cls._media_progress_pending(text) or cls._media_completion_claim(text)
 
     # Muse's agent reports its own media-backend outages in prose, e.g.
     # "视频服务那边暂时过载了（503）" / "视频生成服务暂时不可用" / "video service is overloaded".
@@ -2333,7 +2378,7 @@ class MuseEngine:
                     except Exception:
                         tail = ""
                     if "Still sending" in tail or "Connecting..." in tail:
-                        raise MuseGenerationError("云端 VM 连接超时 (Still sending)")
+                        raise MuseDeliveryError("云端 VM 连接超时 (Still sending)")
                 continue
 
             delta = cur[len(sent):] if cur.startswith(sent) else cur
