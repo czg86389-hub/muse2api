@@ -1530,7 +1530,7 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 if last_exc is not None:
                     break
                 raise MuseGenerationError("生成时限已到（不含排队时间），已停止等待")
-            if quota_hit and (str(last_exc).startswith("视频周额度已耗尽") or deadline - time.monotonic() < 60):
+            if quota_hit and deadline - time.monotonic() < 60:
                 break
             if busy:
                 if deadline - time.monotonic() < BUSY_RETRY_DELAY + BUSY_RETRY_MIN_REMAINING:

@@ -1,6 +1,7 @@
 """账号池与任务存储（JSON 落盘，原子写）。"""
 from __future__ import annotations
 
+import datetime as _dt
 import json
 import os
 import tempfile
@@ -252,6 +253,35 @@ class Store:
         cleaned = sorted(int(x) for x in raw if isinstance(x, (int, float)) and int(x) > cutoff)
         return cleaned
 
+    @staticmethod
+    def _weekly_reset_ts(acc: dict) -> int:
+        """Parse the account quota snapshot's weekly reset date to a timestamp.
+
+        Accepts the strings the quota parser stores ("Dec 25", "Dec 25, 2026",
+        plus Chinese variants). Year-less dates are placed in the current year
+        (bumped to next year when already past by more than a day), matching
+        the weekly cadence. Returns 0 when unparseable.
+        """
+        quota = acc.get("quota") or {}
+        text = str(quota.get("weekly_reset") or "").strip()
+        if not text:
+            return 0
+        text = text.rstrip(".")
+        now_dt = _dt.datetime.now()
+        fmts = ("%b %d, %Y", "%B %d, %Y", "%b %d", "%B %d",
+                "%Y-%m-%d", "%Y/%m/%d", "%m-%d", "%m/%d")
+        for fmt in fmts:
+            try:
+                parsed = _dt.datetime.strptime(text, fmt)
+            except ValueError:
+                continue
+            if "%Y" not in fmt:
+                parsed = parsed.replace(year=now_dt.year)
+                if (now_dt - parsed).days > 1:
+                    parsed = parsed.replace(year=now_dt.year + 1)
+            return int(parsed.timestamp())
+        return 0
+
     def is_video_cooling(self, acc: dict, now: float | None = None) -> bool:
         cur = now if now is not None else time.time()
         return (acc.get("video_cooldown_until") or 0) > cur
@@ -309,8 +339,14 @@ class Store:
                 rolling_wake = (min(vts) + self.VIDEO_WINDOW_SEC + self.VIDEO_QUOTA_BUFFER_SEC) if vts else 0
 
                 if mode == "weekly":
-                    # Local recheck interval, not a prediction of the upstream reset.
-                    until = now + self.VIDEO_QUOTA_MAX_COOLDOWN
+                    # Prefer the real reset time reported by the account's quota
+                    # snapshot ("Dec 25" / "Dec 25, 2026"); fall back to a local
+                    # recheck interval only when it cannot be parsed.
+                    reset_ts = self._weekly_reset_ts(a)
+                    if reset_ts and reset_ts > now:
+                        until = max(now + self.VIDEO_QUOTA_MIN_COOLDOWN, reset_ts)
+                    else:
+                        until = now + self.VIDEO_QUOTA_MAX_COOLDOWN
                 elif mode == "quota":
                     streak = int(a.get("video_quota_streak") or 0) + 1
                     a["video_quota_streak"] = streak
@@ -447,7 +483,7 @@ class Store:
                      force_rotate: bool = False, exclude_id: str | None = None,
                      exclude_ids: set[str] | list[str] | None = None,
                      record_use: bool = True, kind: str | None = None) -> dict | None:
-        """选择可用账号：视频任务自动跳过处于 24h 额度冷却的账号，并优先按 24h 已出片数最少均摊负载。
+        """选择可用账号：视频任务自动跳过处于 24h 额度冷却的账号，并优先最久未用的账号（近似轮询，避免失败号因成功数=0 被反复选中）。
         exclude_ids: 需要排除的账号 ID 集合（例如正在被其他并发线程占用或本次已尝试失败的账号）。"""
         with _LOCK:
             now = time.time()
@@ -488,8 +524,8 @@ class Store:
 
             if is_video:
                 candidates.sort(key=lambda a: (
-                    len(self._prune_video_ts(a, now)),
                     a.get("last_used") or 0.0,
+                    len(self._prune_video_ts(a, now)),
                     a.get("use_count") or 0,
                 ))
             else:
