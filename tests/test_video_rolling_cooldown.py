@@ -29,6 +29,11 @@ with tempfile.TemporaryDirectory() as home:
         "当前视频额度已用完，额度恢复后自动生成并交付这一版。",
         "Sorry, your rolling 24h video quota is exhausted.",
         "Daily video limit reached. Please try again later.",
+        "这次没能生成成功：视频额度已达到过去 7 天的上限，系统提示稍后再试，所以没有成片可交付。",
+        "这次没能生成出成品视频：当前视频生成额度已达最近 7 天上限，通道直接拒绝了生成，所以没有可交付的 MP4 文件。",
+        "这次没能生成成品：Muse 内置视频通道提示最近 7 天的视频生成额度已达上限。",
+        "原因是视频生成额度已达上限：过去 7 天的视频 limit 已用完，系统提示稍后再试。",
+        "Your video quota for the past 7 days has been reached.",
     ):
         assert is_quota(text), f"should detect quota exhaustion: {text}"
         assert not is_pending(text), f"quota reply must not be treated as pending: {text}"
@@ -36,6 +41,7 @@ with tempfile.TemporaryDirectory() as home:
     for text in (
         "已开始使用内置视频通道生成，预计需要 2 分钟。",
         "滚动 24 小时视频额度已恢复，视频已生成，等待附件加载。",
+        "过去 7 天视频额度已恢复，视频已生成，等待附件加载。",
         "视频已生成，规格正好：720x1280 竖屏、时长 6 秒。",
         "",
     ):
@@ -162,24 +168,75 @@ with tempfile.TemporaryDirectory() as home:
     assert app.store.is_video_cooling(a1_obj), "restart-interrupted task must not mask prior quota failure"
     print("PASS: startup seeding ignores restart interruptions and restores rolling cooldown")
 
+    # 8. 7-day quota exhaustion cools for a full 7 days, upgrades legacy short cooldowns on boot, and fast-fails POST /v1/videos with 503.
+    app.store.clear_video_cooldown(a1["id"])
+    until_7d = app.store.mark_video_cooldown(
+        a1["id"],
+        "账号视频/媒体额度已耗尽: 这次没能生成成功：视频额度已达到过去 7 天的上限，系统提示稍后再试",
+        mode="quota",
+    )
+    delta_7d = until_7d - int(time.time())
+    assert 7 * 86400 - 30 <= delta_7d <= 7 * 86400 + 30, f"expected ~7d cooldown, got {delta_7d}s"
+    assert "7天额度冷却" in (app.store.get_account(a1["id"]).get("note") or "")
+
+    # Startup seeding restores 7-day cooldown from tasks.json even >6h after failure,
+    # AND upgrades accounts.json saved weekly cooldown reason that previously had a short 30m/6h cap.
+    app.store.clear_video_cooldown(a2["id"])
+    a2_obj = app.store.get_account(a2["id"])
+    a2_obj["video_cooldown_cleared_at"] = 0
+    a2_obj["video_timestamps"] = []
+    app.store.tasks = {
+        "t_7d_fail": {
+            "kind": "video", "account": a2["id"], "status": "failed",
+            "created_at": now - 10 * 3600, "updated_at": now - 10 * 3600,
+            "error": "模型未生成媒体，仅返回文本: 这次没能生成成功：视频额度已达到过去 7 天的上限，系统提示稍后再试",
+        },
+    }
+    a3_obj = app.store.get_account(a3["id"])
+    a3_obj["video_cooldown_cleared_at"] = 0
+    a3_obj["video_timestamps"] = []
+    a3_obj["video_cooldown_until"] = now + 300
+    a3_obj["video_cooldown_reason"] = "账号视频/媒体额度已耗尽: 过去 7 天的视频 limit 已用完"
+    a3_obj["checked_at"] = now - 3600
+    app.store.seed_video_history_from_tasks()
+    assert (a2_obj["video_cooldown_until"] - now) > 6 * 86400, f"expected ~6.5d left for a2, got {a2_obj['video_cooldown_until'] - now}s"
+    assert (a3_obj["video_cooldown_until"] - now) > 6 * 86400, f"expected ~6.9d left for a3, got {a3_obj['video_cooldown_until'] - now}s"
+
+    # All 3 accounts are now cooling -> POST /v1/videos fast-fails with HTTP 503 ("无可用渠道")
+    import asyncio
+    try:
+        asyncio.run(app.create_video(app.VideoRequest(prompt="test video", model="muse-video-2.0"), _=None))
+    except app.HTTPException as exc:
+        assert exc.status_code == 503, exc.status_code
+        assert "无可用渠道" in str(exc.detail) and "冷却中" in str(exc.detail), exc.detail
+    else:
+        raise AssertionError("create_video should fast-fail 503 when all video accounts are cooling")
+    print("PASS: 7-day cooldown, legacy cooldown upgrade on boot, and 503 fast-fail on all-cooling pool")
+
+    # 9. Startup seeding deduplicates completion times, cleans legacy created_at duplicates,
+    #    and preserves distinct same-second completions (v1.6.18).
+    app.store.clear_video_cooldown(a1["id"])
+    a1_obj = app.store.get_account(a1["id"])
     start, end = now - 500, now - 300
     a1_obj["video_timestamps"] = [start, end - 1, now - 20]
     app.store.tasks = {"a": dict(kind="video", account=a1["id"], status="completed",
                                 created_at=start, updated_at=end)}
     for _ in range(2):
         app.store.seed_video_history_from_tasks()
-        assert a1_obj["video_timestamps"] == [end, now - 20]
-    app.store.tasks["b"] = dict(app.store.tasks["a"], created_at=start+1, video_completed_at=end)
+        assert a1_obj["video_timestamps"] == [end, now - 20], a1_obj["video_timestamps"]
+    app.store.tasks["b"] = dict(app.store.tasks["a"], created_at=start + 1, video_completed_at=end)
     for _ in range(2):
         app.store.seed_video_history_from_tasks()
-        assert a1_obj["video_timestamps"] == [end, end, now - 20]
+        assert a1_obj["video_timestamps"] == [end, end, now - 20], a1_obj["video_timestamps"]
+
+    # Upstream weekly prefix also triggers 7-day video-only cooldown (images stay available).
     app.store.clear_video_cooldown(a1["id"])
     reason = "视频周额度已耗尽（恢复时间未知）"
     with patch.object(app.engine, "reset_thread"):
         app._record_generation_failure(a1_obj, app.MuseQuotaExhaustedError(reason), "video")
-    assert 21595 <= a1_obj["video_cooldown_until"] - time.time() <= 21601
-    assert a1_obj["ok"] and "周额度" in a1_obj["note"]
+    assert 7 * 86400 - 30 <= a1_obj["video_cooldown_until"] - time.time() <= 7 * 86400 + 30
+    assert a1_obj["ok"] and "7天额度冷却" in a1_obj["note"]
     assert app.store.pick_account(preferred_id=a1["id"], rotate=False, kind="image", record_use=False)["id"] == a1["id"]
     assert app.store.pick_account(kind="video", record_use=False) is None
-    print("PASS: repeated startup de-duplication, same-second jobs and weekly video-only pause")
+    print("PASS: repeated startup de-duplication, same-second jobs and 7-day weekly video-only pause")
 print("ALL VIDEO ROLLING COOLDOWN TESTS PASSED!")
