@@ -1257,8 +1257,12 @@ class MuseEngine:
         page.send("Page.navigate", {"url": "https://muse.ai/thread/new"})
         _raw_lw = getattr(self.cfg, "login_wait", None)
         login_wait = 60.0 if _raw_lw is None else float(_raw_lw)
+        try:
+            first_nav_cap = max(8.0, float(os.environ.get("MUSE2API_FIRST_NAV_WAIT", "12") or "12"))
+        except ValueError:
+            first_nav_cap = 12.0
         if login_wait > 20.0:
-            first_wait = min(45.0, login_wait * 0.5)
+            first_wait = min(first_nav_cap, login_wait * 0.5)
             if self._wait_ws_ready(page, timeout=first_wait):
                 self.current_acc_id = account_id
                 return page

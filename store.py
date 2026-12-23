@@ -240,6 +240,7 @@ class Store:
 
     VIDEO_WINDOW_SEC = 86400
     VIDEO_WEEKLY_COOLDOWN_SEC = 7 * 86400  # 命中过去/最近 7 天视频额度上限时冷却 7 天
+    VIDEO_REGION_COOLDOWN_SEC = 12 * 3600  # 命中账号/出口地区不支持视频生成时冷却 12 小时（改代理自动解除）
     VIDEO_QUOTA_MIN_COOLDOWN = 1800      # 至少冷却 30 分钟
     VIDEO_QUOTA_MAX_COOLDOWN = 6 * 3600  # 普通 24h 额度单次最长冷却 6 小时后自动复探
     VIDEO_QUOTA_BUFFER_SEC = 300         # 超过 24h 最旧记录再多留 5 分钟缓冲
@@ -260,6 +261,18 @@ class Store:
     @classmethod
     def is_weekly_video_quota_reason(cls, reason: str) -> bool:
         return bool(reason and cls._WEEKLY_QUOTA_RE.search(reason))
+
+    _REGION_VIDEO_RE = re.compile(
+        r"(?:国家|(?:所在|当前)[^。！？!?\n]{0,8}地区)[^。！？!?\n]{0,28}(?:不支持|不提供|不可用|暂不支持|未开放|无法使用)|"
+        r"返回(?:了)?地区限制|地区(?:受限|限制)|"
+        r"\b(?:country|region)\b[^.\n]{0,48}\b(?:not\s+(?:supported|available)|unavailable|unsupported|restricted)\b|"
+        r"\b(?:not\s+(?:supported|available)|unavailable)\s+in\s+(?:your\s+|this\s+)?(?:country|region)\b",
+        re.I,
+    )
+
+    @classmethod
+    def is_region_video_reason(cls, reason: str) -> bool:
+        return bool(reason and cls._REGION_VIDEO_RE.search(reason))
 
     @staticmethod
     def format_cooldown_wake(until: int, now: int | None = None) -> str:
@@ -332,7 +345,9 @@ class Store:
                 rolling_wake = (min(vts) + self.VIDEO_WINDOW_SEC + self.VIDEO_QUOTA_BUFFER_SEC) if vts else 0
 
                 is_weekly = (mode == "weekly") or (mode == "quota" and self.is_weekly_video_quota_reason(reason))
-                if is_weekly:
+                if mode == "region":
+                    until = now + self.VIDEO_REGION_COOLDOWN_SEC
+                elif is_weekly:
                     streak = int(a.get("video_quota_streak") or 0) + 1
                     a["video_quota_streak"] = streak
                     until = now + self.VIDEO_WEEKLY_COOLDOWN_SEC
@@ -360,7 +375,14 @@ class Store:
                 a["video_cooldown_until"] = int(until)
                 a["video_cooldown_reason"] = (reason or "")[:200]
                 wake_str = self.format_cooldown_wake(int(until), now)
-                tag = "7天额度冷却" if is_weekly else ("额度冷却" if mode == "quota" else "超时冷却")
+                if mode == "region":
+                    tag = "地区受限冷却"
+                elif is_weekly:
+                    tag = "7天额度冷却"
+                elif mode == "quota":
+                    tag = "额度冷却"
+                else:
+                    tag = "超时冷却"
                 a["ok"] = True
                 a["note"] = f"⏳ 视频{tag}至 {wake_str}（24h已出 {len(vts)} 条）: {(reason or '')[:140]}"
                 a["checked_at"] = now

@@ -81,3 +81,58 @@ with tempfile.TemporaryDirectory() as home:
         assert res["filename"] == "recovered.mp4", res
         assert len(calls) == 3 and len(set(calls)) == 3, calls
 print("PASS: pool fails over across weekly-quota account and single-account risk failure onto healthy account")
+
+# 5. Region-restricted video refusal cools the blocked account's video channel, avoids other accounts
+# on the same region-blocked proxy exit, and fails over onto a working exit within the same task
+# (while content/policy refusals remain terminal without rotating).
+with tempfile.TemporaryDirectory() as home:
+    os.environ.update(MUSE2API_HOME=home, MUSE2API_PROFILE_ROOT=home, MUSE2API_KEY="test-only")
+    spec = importlib.util.spec_from_file_location("region_rotate_app", ROOT / "app.py")
+    app = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = app
+    spec.loader.exec_module(app)
+    r1 = app.store.add_account({"hatch_sess": "reg1", "hatch_vml": "1", "hatch_native_auth_device": "1"}, "reg1")
+    r2 = app.store.add_account({"hatch_sess": "reg2", "hatch_vml": "2", "hatch_native_auth_device": "2"}, "reg2")
+    jp = app.store.add_account({"hatch_sess": "jp_ok", "hatch_vml": "3", "hatch_native_auth_device": "3"}, "jp_ok")
+    app.store.update_account(r1["id"], proxy={"server": "socks5://159.54.163.255:40001"}, last_used=1.0)
+    app.store.update_account(r2["id"], proxy={"server": "socks5://159.54.163.255:40001"}, last_used=2.0)
+    app.store.update_account(jp["id"], proxy={}, last_used=3.0)
+
+    seen_reg = []
+
+    def region_then_ok(cookies, prompt, **kwargs):
+        seen_reg.append(cookies["hatch_sess"])
+        if cookies["hatch_sess"] in ("reg1", "reg2"):
+            raise app.MuseModelRefusalError(
+                "模型未生成媒体，仅返回文本: 这段没生成出来，没有可播放的视频。视频生成通道返回地区限制，当前账号所在国家/地区不提供该功能，重试也无效")
+        return {"filename": "jp_video.mp4", "size": 2048, "kind": "video"}
+
+    with patch.object(app, "_renew_and_persist", side_effect=lambda ident, **_: app.store.get_account(ident)), \
+         patch.object(app.engine, "start"), patch.object(app.engine, "generate", side_effect=region_then_ok), \
+         patch.object(app.engine, "reset_thread"), patch.object(app.engine, "close_current_page"):
+        res, winner = app._run_generation_locked("video", "video", 180, deadline=app.time.monotonic() + 180)
+    assert res["filename"] == "jp_video.mp4" and winner == jp["id"], (res, winner)
+    # Must skip r2 (same blocked proxy!) and go straight from r1 -> jp_ok!
+    assert seen_reg == ["reg1", "jp_ok"], seen_reg
+    assert app.store.is_video_cooling(app.store.get_account(r1["id"])), "r1 must be in video cooldown"
+    # Clearing proxy via patch_account automatically lifts region video cooldown
+    app.patch_account(r1["id"], app.AccountPatch(label="reg1", enabled=True, proxy=None))
+    assert not app.store.is_video_cooling(app.store.get_account(r1["id"])), "clearing proxy must clear region cooldown"
+
+    # Policy refusal must still be terminal (no rotation)
+    pol_calls = []
+
+    def policy_refuse(cookies, prompt, **kwargs):
+        pol_calls.append(cookies["hatch_sess"])
+        raise app.MuseModelRefusalError("模型未生成媒体，仅返回文本: 视频生成失败：内容违反使用政策。")
+
+    with patch.object(app, "_renew_and_persist", side_effect=lambda ident, **_: app.store.get_account(ident)), \
+         patch.object(app.engine, "start"), patch.object(app.engine, "generate", side_effect=policy_refuse), \
+         patch.object(app.engine, "reset_thread"), patch.object(app.engine, "close_current_page"):
+        try:
+            app._run_generation_locked("video", "video", 180, deadline=app.time.monotonic() + 180)
+            raise AssertionError("expected policy refusal")
+        except app.MuseModelRefusalError:
+            pass
+    assert len(pol_calls) == 1, f"policy refusal must not rotate, got {pol_calls}"
+print("PASS: region-blocked video account cools down, skips same proxy exit, and auto-clears on proxy edit")
