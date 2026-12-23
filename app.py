@@ -36,6 +36,8 @@ import hashlib
 import json
 import logging
 import os
+import secrets
+import tempfile
 import re
 import queue
 import threading
@@ -49,7 +51,7 @@ from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse,
                                Response, StreamingResponse)
 from pydantic import model_validator, BaseModel, Field, SecretStr, field_validator
 
-from config import CFG
+from config import API_KEY_FROM_ENV, CFG
 from engine import (ESSENTIAL_COOKIES, MAX_REFERENCE_IMAGE_BYTES,
                     MAX_REFERENCE_IMAGES, MAX_REFERENCE_TOTAL_BYTES,
                     REFERENCE_MIME_EXT, MuseAttachmentRejectedError, MuseAuthError,
@@ -218,6 +220,8 @@ class AccountPoolManager:
                     acc = self.store.get_account(account_id)
                     if not acc or not acc.get("enabled", True):
                         raise MuseAuthError(f"指定账号 {account_id} 不存在或已禁用")
+                    if kind == "video" and self.store.is_video_cooling(acc):
+                        raise MuseQuotaExhaustedError("指定账号的视频处于冷却中，请稍后再试")
                     if account_id not in self.busy_accounts:
                         self.busy_accounts.add(account_id)
                         return acc
@@ -243,6 +247,9 @@ class AccountPoolManager:
                 live = [a for a in self.store.accounts if a.get("enabled", True) and a.get("cookies")]
                 if not live:
                     raise MuseAuthError("没有可用账号，请先在管理页面导入 cookie")
+                # Busy leases may free up; IDs excluded for this attempt never will.
+                if not account_id and extra and all(a["id"] in extra for a in live):
+                    raise MuseGenerationError("本次任务没有其他可用账号")
                 if not account_id and kind == "video" and not self.store.has_non_cooling_video_account(extra):
                     earliest = self.store.earliest_video_cooldown(extra)
                     if earliest and earliest > int(time.time()):
@@ -259,7 +266,7 @@ class AccountPoolManager:
                             mins = max(1, int(left / 60))
                             span = f"约 {mins} 分钟后"
                         raise MuseQuotaExhaustedError(
-                            f"当前可用账号的视频额度均在冷却中，最早{span}（{wake}）自动恢复"
+                            f"当前可用账号的视频额度均在冷却中，最早{span}（{wake}）可重试，实际额度以 Muse 为准"
                         )
                     raise MuseQuotaExhaustedError("暂无未冷却的可用视频账号，请稍后再试或导入新账号")
 
@@ -1602,7 +1609,7 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                                       reference_image=reference_image, **engine_kwargs)
                 store.mark(cur_acc["id"], True, "")
                 if kind == "video":
-                    store.record_video_success(cur_acc["id"])
+                    res["video_completed_at"] = store.record_video_success(cur_acc["id"])
                 _sync_cookies(cur_acc["id"])
                 return res, cur_acc["id"]
             except Exception as exc:  # noqa: BLE001 - dispatched below
@@ -1637,9 +1644,10 @@ def _record_generation_failure(cur_acc: dict, exc: Exception, kind: str = "video
         return exc
     if isinstance(exc, MuseQuotaExhaustedError):
         if kind == "video":
-            until = store.mark_video_cooldown(cur_acc["id"], str(exc), mode="quota")
+            weekly = str(exc).startswith("视频周额度已耗尽") or store.is_weekly_video_quota_reason(str(exc))
+            until = store.mark_video_cooldown(cur_acc["id"], str(exc), mode="weekly" if weekly else "quota")
             wake_str = store.format_cooldown_wake(until)
-            kind_label = "7天" if store.is_weekly_video_quota_reason(str(exc)) else "24h"
+            kind_label = "7天" if weekly else "24h"
             log.warning("【额度冷却】账号 %s 触发 %s 视频额度上限，已自动冷却至 %s",
                         cur_acc["id"], kind_label, wake_str)
         else:
@@ -1972,7 +1980,7 @@ async def create_video(req: VideoRequest, _=Depends(auth)):
             vurl = media_url(res["filename"])
             store.update_task(task["id"], status="completed", progress=100, account=acc_id,
                               **timing.finish(),
-                              url=vurl,
+                              video_completed_at=res.get("video_completed_at"), url=vurl,
                               video={"url": vurl},
                               result={"url": vurl,
                                       "filename": res["filename"],
@@ -2932,14 +2940,69 @@ def get_apikey(_=Depends(auth)):
             "media_url": f"{base}/v1/media/{{name}}" if base else "/v1/media/{name}"}
 
 
+_KEY_LOCK = threading.Lock()
+
+
+def _data_key_file():
+    if os.getenv("MUSE2API_DOCKER") == "1":
+        return os.path.join(CFG.data_dir, "muse2api.key")
+    return None
+
+
+def _save_api_key(key: str):
+    path = _data_key_file()
+    if path is None:
+        _persist_env("MUSE2API_KEY", key)
+        return
+    _atomic_secret(path, key + "\n")
+
+
+def _atomic_secret(path: str, contents: str):
+    # mkstemp creates a private file before any secret is written.
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".muse2api-key-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(contents)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def _init_api_key():
+    if API_KEY_FROM_ENV:
+        return
+    path = _data_key_file()
+    if path:
+        try:
+            with open(path, encoding="utf-8") as f:
+                saved = f.read().strip()
+        except FileNotFoundError:
+            pass
+        else:
+            if not saved or "\n" in saved:
+                raise RuntimeError("持久化 API Key 文件无效，请恢复备份或显式配置 MUSE2API_KEY")
+            CFG.api_key = saved
+            return
+    if not CFG.api_key or path:
+        key = CFG.api_key or "m2a_" + secrets.token_hex(24)
+        _save_api_key(key)
+        CFG.api_key = key
+        log.info("API Key 已保存至 %s，请在服务器本地查看", path or os.path.join(CFG.base_dir, ".env"))
+
+
 @app.post("/admin/apikey/rotate")
 def rotate_apikey(_=Depends(auth)):
-    """生成新的 API Key，写入 .env 并立即生效（不用重启）。"""
-    import secrets
-    new_key = "m2a_" + secrets.token_hex(24)
-    old = CFG.api_key
-    CFG.api_key = new_key
-    _persist_env("MUSE2API_KEY", new_key)
+    """Publish the new key only after its durable write succeeds."""
+    if API_KEY_FROM_ENV and _data_key_file():
+        raise HTTPException(409, "密钥由部署环境指定，请修改 MUSE2API_KEY 后重建容器或重启服务")
+    with _KEY_LOCK:
+        new_key = "m2a_" + secrets.token_hex(24)
+        old = CFG.api_key
+        _save_api_key(new_key)
+        CFG.api_key = new_key
     return {"ok": True, "api_key": new_key, "previous": old,
             "message": "已生成新 Key 并立即生效；旧 Key 已失效，请更新下游项目"}
 
@@ -2959,10 +3022,7 @@ def _persist_env(key: str, value: str):
             found = True
     if not found:
         lines.append(f"{key}={value}")
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines).strip() + "\n")
-    os.replace(tmp, path)
+    _atomic_secret(path, "\n".join(lines).strip() + "\n")
 
 
 # ------------------------- 管理：Cookie 获取 -------------------------
@@ -3636,12 +3696,7 @@ async def _startup():
             store.update_task(task["id"], status="failed", error="服务重启中断了任务，请重新提交")
     if _seed_overload_from_tasks(store.list_tasks(200)):
         log.warning("【并行生成】最近的任务遇到过 muse.ai 过载，视频将先按并行模式生成")
-    if not CFG.api_key:
-        import secrets
-        new_key = "m2a_" + secrets.token_hex(24)
-        CFG.api_key = new_key
-        _persist_env("MUSE2API_KEY", new_key)
-        log.info("🔑 未检测到 MUSE2API_KEY，已自动生成初始密钥: %s", new_key)
+    _init_api_key()
     asyncio.create_task(_keepalive_loop())
 
 

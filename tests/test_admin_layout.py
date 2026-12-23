@@ -82,7 +82,7 @@ with tempfile.TemporaryDirectory(prefix='muse-layout-',dir=Path.home()) as home:
   measure="""(()=>{const s=document.querySelector('aside.sidebar'),m=document.querySelector('main'),w=document.querySelector('#poolBody').closest('.tblwrap'),n=document.querySelector('#poolBody td.ellip'),r=document.querySelector('#poolBody tr:first-child');return {viewport:innerWidth,sidebarWidth:s?s.getBoundingClientRect().width:0,mainWidth:m.getBoundingClientRect().width,bodyWidth:document.documentElement.scrollWidth,tableWidth:w.clientWidth,tableScroll:w.scrollWidth,noteDisplay:getComputedStyle(n).display,noteWhiteSpace:getComputedStyle(n).whiteSpace,buttons:r.querySelectorAll('button').length,visibleActs:r.querySelectorAll('.acts > button, .more-trigger').length,menuItems:r.querySelectorAll('.more-menu [role="menuitem"]').length,hasToggle:!!r.querySelector('input[type="checkbox"]')}})()"""
   for lang in (['zh'] if args.probe_only else ['zh','en']):
    if lang=='en':
-    page.js("localStorage.setItem('muse2api_lang','en');location.reload()");wait("document.querySelectorAll('#poolBody tr').length===8")
+    page.js("localStorage.setItem('muse2api_lang','en');location.reload()");wait("typeof LANG !== 'undefined' && LANG==='en' && document.querySelectorAll('#poolBody tr').length===8")
    network.clear()
    server_state['mode']='update'
    page.js("loadRepoStatus(true)",await_promise=True)

@@ -8,6 +8,10 @@ from dataclasses import dataclass, field
 _DEFAULT_BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
+# An explicit deployment key wins; Compose also passes an empty value by default.
+API_KEY_FROM_ENV = bool(os.environ.get("MUSE2API_KEY", "").strip())
+
+
 def _load_dotenv():
     """自动加载项目根目录下的 .env 文件（不覆盖已存在的系统环境变量）。"""
     base = os.environ.get("MUSE2API_HOME") or _DEFAULT_BASE_DIR
@@ -23,7 +27,7 @@ def _load_dotenv():
                 k, v = s.split("=", 1)
                 k = k.strip()
                 v = v.strip().strip("'\"")
-                if k and k not in os.environ:
+                if k and (k not in os.environ or (k == "MUSE2API_KEY" and not API_KEY_FROM_ENV)):
                     os.environ[k] = v
     except OSError:
         pass
@@ -87,7 +91,7 @@ class Config:
                                                   "muse2api-profiles")))
 
     # 鉴权
-    api_key: str = field(default_factory=lambda: _env("MUSE2API_KEY", ""))
+    api_key: str = field(default_factory=lambda: _env("MUSE2API_KEY", "").strip())
 
     # 对外地址（管理页面显示「接入地址」用；留空则页面用当前域名兜底）
     public_base: str = field(
