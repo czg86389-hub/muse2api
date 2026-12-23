@@ -38,6 +38,17 @@ Upload one product photo and get talking-head sales videos, story-style ad short
 ---
 
 
+## v1.6.19 升级事项
+
+- **参考图 8 MiB 内联预算预压缩与上传拒收秒级快败（#92）**：适配 `muse.ai` 输入框多图共享 8 MiB 内联总预算限制（超预算 WebP/大图会被前端直接拒收），上传前通过 FFmpeg 按 7 MiB 安全预算公平分配并自动预转码为 JPEG；捕获输入框附件拒收提示（`too large to attach` 等）时 1 秒内立即返回 `MuseAttachmentRejectedError`，不再空等 60 秒或无意义切换第二账号重传。
+- **视频周/7 天额度冷却换号、丢附件 30s 兜底与异代理故障转移（#92、#95、#97）**：
+  - 修复单号命中周/过去 7 天视频额度上限时未继续换号的问题：自动将该号视频通道冷却 7 天（生图与对话不受影响）并在同一任务内无缝切换池内健康账号继续出片；当池内所有可用账号均在冷却中时，`POST /v1/videos` 立即返回 `HTTP 503 无可用渠道` 供上游网关秒切渠道。
+  - 精细区分「正在生成」前置状态气泡（继续等待至任务超时，不在 420 秒重提吞配额）与「成品好了/视频已生成」完成宣称：若模型宣称已完成但逾 **30 秒**仍未挂载任何媒体卡片，或单账号返回风控/异常占位（`This message couldn’t be displayed.` / 自建 `Scheduled task`），或网关 30 秒 `Still sending` 未确认送达（`MuseDeliveryError`，额外提供 `MUSE2API_DELIVERY_RETRIES=1` 次重试），均自动换号重试且**优先挑选不同代理出口**的账号；同时忽略 `presentation-file` 非媒体文档卡片对拒答/通道按钮点击的干扰。
+- **更新链路专属 GitHub 加速前缀与代理支持（#99）**：新增可选环境变量 `GITHUB_PROXY_PREFIX`（如 `https://gh-proxy.com`）与 `GITHUB_UPDATE_PROXY`（标准 HTTP/HTTPS/SOCKS5 代理）以及 `MUSE2API_GITHUB_TIMEOUT`（默认 12 秒），**仅作用于版本检查与在线升级出口**（`api.github.com`、`raw.githubusercontent.com`、`codeload.github.com` 及更新 `git fetch`），绝不干扰 Muse 与 Chromium 业务流量；配置了 `GITHUB_TOKEN` 时默认禁止走公共加速前缀以防凭据外泄，镜像站不支持 API 域名或超时时自动回退直连。**只需更新服务，浏览器扩展（1.0.3）与油猴脚本（1.1.2）无需升级。**
+
+**English:** v1.6.19 adds FFmpeg fair-share pre-compression for Muse's 8 MiB inline image budget and fast-fail composer rejection detection (#92); fixes intra-task failover on weekly/7-day video quota exhaustion (7-day video-only cooldown + HTTP 503 fast-fail when the entire pool is cooling), 30s missing-attachment failover on completion claims, proxy-diverse retries on `Still sending` (`MuseDeliveryError`), and single-account `couldn't be displayed` / `Scheduled task` rotation (#92, #95, #97); and adds updater-only `GITHUB_PROXY_PREFIX` & `GITHUB_UPDATE_PROXY` options with token-leak protection and direct fallback (#99). Update the service only; extension (`1.0.3`) and userscript (`1.1.2`) are unchanged.
+
+
 ## v1.6.18 升级事项
 
 - **视频回传（#98、#92、#95）**：先收到「正在生成」再出现视频卡片时，继续等待至原任务时限。封面、空卡片和文档预览不算成片；不因等待满 420 秒而重新提交。明确拒答、服务故障与额度不足仍分别报告。
@@ -647,7 +658,7 @@ python3 tools/build_admin.py --check
 
 <p align="center">
   <a href="https://github.com/czg86389-hub/muse2api/graphs/contributors">
-    <img src="web/contributors.svg" width="100%" alt="MUSE2API All 32 Contributors" />
+    <img src="web/contributors.svg" width="100%" alt="MUSE2API All 34 Contributors" />
   </a>
 </p>
 
@@ -674,17 +685,15 @@ python3 tools/build_admin.py --check
 - <img src="https://avatars.githubusercontent.com/u/78256338?s=48&v=4" width="20" height="20" align="absmiddle" alt="@miaocell" /> **[@miaocell](https://github.com/miaocell)** (PR [#59](https://github.com/czg86389-hub/muse2api/pull/59)) —— 新增 Windows 10/11 裸机部署文档与 `deploy/windows` 一键启停控制脚本（严格校验进程归属与独立 Profile）
 - <img src="https://avatars.githubusercontent.com/u/194059172?s=48&v=4" width="20" height="20" align="absmiddle" alt="@qingxingLi" /> **[@qingxingLi](https://github.com/qingxingLi)** (PR [#77](https://github.com/czg86389-hub/muse2api/pull/77)) —— 为 `/v1/chat/completions` 与 `/v1/responses` 增加 `image_url` / `input_image` 多模态图片上传与离线回归测试
 - <img src="https://avatars.githubusercontent.com/u/206566255?s=48&v=4" width="20" height="20" align="absmiddle" alt="@PIRLO0204" /> **[@PIRLO0204](https://github.com/PIRLO0204)** (PR [#79](https://github.com/czg86389-hub/muse2api/pull/79)) —— 修复中文首帧生成回复在视频附件延迟挂载前被误判为纯文字拒答的问题
-- <img src="https://avatars.githubusercontent.com/u/62228193?s=48&v=4" width="20" height="20" align="absmiddle" alt="@falser101" /> **[@falser101](https://github.com/falser101)** (PR [#86](https://github.com/czg86389-hub/muse2api/pull/86))、**[@EvanYan1024](https://github.com/EvanYan1024)** (PR [#80](https://github.com/czg86389-hub/muse2api/pull/80))、**[@hhui0001](https://github.com/hhui0001)** (PR [#83](https://github.com/czg86389-hub/muse2api/pull/83)) —— 适配 muse.ai 视频懒加载封面卡片查看器取流、弹窗可靠关闭与内置视频通道自动确认点击
+- <img src="https://avatars.githubusercontent.com/u/62228193?s=48&v=4" width="20" height="20" align="absmiddle" alt="@falser101" /> **[@falser101](https://github.com/falser101)** (PR [#86](https://github.com/czg86389-hub/muse2api/pull/86))、**[@EvanYan1024](https://github.com/EvanYan1024)** (PR [#80](https://github.com/czg86389-hub/muse2api/pull/80), [#92](https://github.com/czg86389-hub/muse2api/pull/92))、**[@hhui0001](https://github.com/hhui0001)** (PR [#83](https://github.com/czg86389-hub/muse2api/pull/83)) —— 适配 muse.ai 视频懒加载封面查看器取流与内置通道自动确认；贡献两段式状态气泡识别、7 天视频额度冷却与全池冷却 503 快败、参考图 8 MiB 内联预算预压缩、丢附件 30s 兜底及异代理送达换号
 - <img src="https://avatars.githubusercontent.com/u/18278604?s=48&v=4" width="20" height="20" align="absmiddle" alt="@joslynSmall" /> **[@joslynSmall](https://github.com/joslynSmall)** (Issue [#84](https://github.com/czg86389-hub/muse2api/issues/84)) —— 定位并提供 `ensure_page` 弱网单次导航卡住时的两阶段自动重导航方案
 - <img src="https://avatars.githubusercontent.com/u/3941038?s=48&v=4" width="20" height="20" align="absmiddle" alt="@breakplus" /> **[@breakplus](https://github.com/breakplus)** (Issue [#85](https://github.com/czg86389-hub/muse2api/issues/85)) —— 定位并提供助手后台检索/多阶段输出在 5 秒停顿后提前截断 `chat_stream` 的修复方案
 - <img src="https://avatars.githubusercontent.com/u/65352820?s=48&v=4" width="20" height="20" align="absmiddle" alt="@p369349074" /> **[@p369349074](https://github.com/p369349074)** (PR [#87](https://github.com/czg86389-hub/muse2api/pull/87), [#88](https://github.com/czg86389-hub/muse2api/pull/88)) —— 修复镜像托管部署同版本提交差异误报升级、公开更新检查误置登录态及粘贴 API Key 验真交互问题
 - <img src="https://avatars.githubusercontent.com/u/191546630?s=48&v=4" width="20" height="20" align="absmiddle" alt="@laolaoshiren" /> **[@laolaoshiren](https://github.com/laolaoshiren)** (PR [#89](https://github.com/czg86389-hub/muse2api/pull/89)) —— 贡献滚动 24h 视频额度耗尽检测、账号级动态冷却、24h 视频均衡选号与任务内无缝换号机制
-
-本次视频修复还参考了以下贡献（按功能选取，非整包合并）：
-
-- **[@EvanYan1024](https://github.com/EvanYan1024)**（[#92](https://github.com/czg86389-hub/muse2api/pull/92)）—— 视频进度消息、延迟卡片、按完成时间去重。
-- **[@puyujian](https://github.com/puyujian)**（[#95](https://github.com/czg86389-hub/muse2api/pull/95)）—— 区分生成中的消息、脚本文案及服务错误。
-- **[@blueslmj](https://github.com/blueslmj)**（[#97](https://github.com/czg86389-hub/muse2api/pull/97)）—— 每周视频生成上限的实际话术和识别思路。
+- <img src="https://avatars.githubusercontent.com/u/46592377?s=48&v=4" width="20" height="20" align="absmiddle" alt="@puyujian" /> **[@puyujian](https://github.com/puyujian)** (PR [#95](https://github.com/czg86389-hub/muse2api/pull/95)) —— 贡献两段式生成中状态语区分、Muse Video 2 服务端错误识别与单账号风控/定时任务异常自动换号
+- <img src="https://avatars.githubusercontent.com/u/7278262?s=48&v=4" width="20" height="20" align="absmiddle" alt="@blueslmj" /> **[@blueslmj](https://github.com/blueslmj)** (PR [#97](https://github.com/czg86389-hub/muse2api/pull/97)) —— 贡献每周视频生成上限话术识别、拒答分支前置额度拦截与自动换号机制
+- <img src="https://avatars.githubusercontent.com/u/142058098?s=48&v=4" width="20" height="20" align="absmiddle" alt="@aier2023" /> **[@aier2023](https://github.com/aier2023)** (Issue [#98](https://github.com/czg86389-hub/muse2api/issues/98)) —— 排查并提供视频生成过渡确认气泡被提前误判为拒答的实测定位与修复验证
+- <img src="https://avatars.githubusercontent.com/u/133436357?s=48&v=4" width="20" height="20" align="absmiddle" alt="@shixiawuheng" /> **[@shixiawuheng](https://github.com/shixiawuheng)** (Issue [#99](https://github.com/czg86389-hub/muse2api/issues/99)) —— 提出并梳理更新链路独立 GitHub 加速前缀、代理隔离与私有 Token 防外泄方案
 
 欢迎大家提交 PR 与 Issue，共同把项目打磨得更强更好用！
 

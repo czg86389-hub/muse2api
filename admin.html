@@ -442,8 +442,8 @@
   .more-menu .menu-sep{height:1px;background:var(--line);margin:3px 4px}
   .more-menu button.danger-item{color:var(--bad)}
   .more-menu button.danger-item:hover{background:rgba(248,113,113,.15);color:#fca5a5}
-  #poolBody td.ellip{display:table-cell;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  #poolBody .note-ellip{display:block;min-width:120px;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  #poolBody td.ellip{display:table-cell;white-space:normal;overflow-wrap:anywhere}
+  #poolBody .note-ellip{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;max-width:240px;overflow:hidden;white-space:normal;overflow-wrap:anywhere}
   #poolBody .proxy-summary{display:block;max-width:100%}
   .empty{text-align:center;color:var(--muted);padding:34px 10px;font-size:13px}
 

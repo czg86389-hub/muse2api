@@ -44,6 +44,8 @@ CONTRIBUTORS = [
     ("laolaoshiren", 191546630),
     ("puyujian", 46592377),
     ("blueslmj", 7278262),
+    ("aier2023", 142058098),
+    ("shixiawuheng", 133436357),
 ]
 
 

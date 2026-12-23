@@ -3448,10 +3448,68 @@ def _read_env_key(key: str) -> str:
             for ln in f.read().splitlines():
                 s = ln.strip()
                 if s.startswith(key + "="):
-                    return s.split("=", 1)[1].strip()
+                    return s.split("=", 1)[1].strip().strip("'\"")
     except OSError:
         pass
     return ""
+
+
+def _github_update_transport(token: str = "") -> tuple[str, str, int]:
+    """Return (mirror_prefix, http_proxy, timeout_sec) scoped strictly to the GitHub updater."""
+    raw_prefix = (
+        _read_env_key("MUSE2API_GITHUB_PROXY_PREFIX")
+        or _read_env_key("GITHUB_PROXY_PREFIX")
+    ).strip()
+    prefix = raw_prefix.rstrip("/") if raw_prefix.startswith(("http://", "https://")) else ""
+    allow_token = (
+        _read_env_key("MUSE2API_GITHUB_PROXY_ALLOW_TOKEN") == "1"
+        or _read_env_key("GITHUB_PROXY_ALLOW_TOKEN") == "1"
+    )
+    if prefix and token and not allow_token:
+        # Never forward GITHUB_TOKEN or private repo URLs to third-party public mirrors by default.
+        prefix = ""
+    update_proxy = (
+        _read_env_key("MUSE2API_GITHUB_UPDATE_PROXY")
+        or _read_env_key("GITHUB_UPDATE_PROXY")
+    ).strip()
+    try:
+        timeout = max(4, int(_read_env_key("MUSE2API_GITHUB_TIMEOUT") or "12"))
+    except ValueError:
+        timeout = 12
+    return prefix, update_proxy, timeout
+
+
+def _github_update_get(url: str, *, token: str = "", timeout: int | None = None,
+                       headers: dict | None = None, params: dict | None = None):
+    """Fetch a GitHub update URL with optional updater-only proxy or mirror prefix (with direct fallback)."""
+    import requests
+    prefix, update_proxy, default_timeout = _github_update_transport(token=token)
+    req_timeout = timeout if timeout is not None else default_timeout
+    base_kw: dict[str, Any] = {"timeout": req_timeout}
+    if params is not None:
+        base_kw["params"] = params
+    if update_proxy:
+        base_kw["proxies"] = {"http": update_proxy, "https": update_proxy}
+    if prefix:
+        mirror_headers = dict(headers or {})
+        if not (
+            _read_env_key("MUSE2API_GITHUB_PROXY_ALLOW_TOKEN") == "1"
+            or _read_env_key("GITHUB_PROXY_ALLOW_TOKEN") == "1"
+        ):
+            mirror_headers.pop("Authorization", None)
+        mirror_kw = dict(base_kw)
+        if mirror_headers:
+            mirror_kw["headers"] = mirror_headers
+        try:
+            resp = requests.get(f"{prefix}/{url}", **mirror_kw)
+            if getattr(resp, "status_code", 200) < 400:
+                return resp
+        except Exception:
+            pass
+    direct_kw = dict(base_kw)
+    if headers is not None:
+        direct_kw["headers"] = headers
+    return requests.get(url, **direct_kw)
 
 
 def _read_local_version() -> dict:
@@ -3502,7 +3560,6 @@ def _check_update_sync(force: bool = False, _auto_upgrade: bool = False) -> dict
     now = time.time()
     if not force and _UPDATE_CACHE["data"] and now - _UPDATE_CACHE["ts"] < 90:
         return _UPDATE_CACHE["data"]
-    import requests
     from urllib.parse import quote
     local = _read_local_version()
     local_version = str(local.get("version") or "unknown")
@@ -3527,9 +3584,9 @@ def _check_update_sync(force: bool = False, _auto_upgrade: bool = False) -> dict
     if token:
         headers["Authorization"] = f"Bearer {token}"
     try:
-        response = requests.get(
+        response = _github_update_get(
             f"https://api.github.com/repos/{REPO_SLUG}/commits",
-            params={"sha": REPO_REF, "per_page": 5}, headers=headers, timeout=6)
+            token=token, params={"sha": REPO_REF, "per_page": 5}, headers=headers)
         response.raise_for_status()
         raw_commits = response.json()
         remote_commit = raw_commits[0]["sha"] if raw_commits else ""
@@ -3544,9 +3601,9 @@ def _check_update_sync(force: bool = False, _auto_upgrade: bool = False) -> dict
         errors.append("远端提交读取失败")
     # Pin release notes and version to the same commit as the reported remote SHA.
     try:
-        response = requests.get(
+        response = _github_update_get(
             f"https://raw.githubusercontent.com/{REPO_SLUG}/{quote(remote_commit or REPO_REF, safe='')}/version.json",
-            timeout=6)
+            token=token)
         response.raise_for_status()
         remote = response.json()
         remote_version = str(remote.get("version") or "")
@@ -3576,16 +3633,27 @@ def _upgrade_from_github_sync() -> dict:
         raise HTTPException(409, "此实例通过镜像部署，请从配置的仓库分支构建并更新容器")
     if GEN_LOCK.locked() or any(t.get("status") in ("queued", "processing") for t in store.tasks.values()):
         raise HTTPException(409, "仍有任务排队或运行，请等待任务完成后更新")
-    import requests
     import tarfile
     target = _check_update_sync(force=True, _auto_upgrade=False).get("remote_commit", "")
     if not re.fullmatch(r"[0-9a-f]{40}", target):
         raise HTTPException(502, "无法确认远端目标提交，未执行更新")
+    token = _read_env_key("GITHUB_TOKEN")
+    prefix, update_proxy, _ = _github_update_transport(token=token)
     upgraded_via = ""
     try:
-        _ensure_git_repo(_read_env_key("GITHUB_TOKEN"))
-        for command in (["fetch", "origin", REPO_REF],
-                        ["checkout", "-f", target, "--", "."],
+        _ensure_git_repo(token)
+        fetch_opts: list[str] = []
+        if update_proxy:
+            fetch_opts.extend(["-c", f"http.proxy={update_proxy}", "-c", f"https.proxy={update_proxy}"])
+        if prefix:
+            fetch_opts.extend(["-c", f"url.{prefix}/https://github.com/.insteadOf=https://github.com/"])
+        fetch_res = _git([*fetch_opts, "fetch", "origin", REPO_REF], timeout=45)
+        if fetch_res.returncode != 0 and prefix:
+            # Mirror git smart-HTTP failed; retry direct origin once before falling back to tarball.
+            direct_opts = ["-c", f"http.proxy={update_proxy}", "-c", f"https.proxy={update_proxy}"] if update_proxy else []
+            fetch_res = _git([*direct_opts, "fetch", "origin", REPO_REF], timeout=45)
+        fetch_res.check_returncode()
+        for command in (["checkout", "-f", target, "--", "."],
                         ["reset", "--mixed", target]):
             result = _git(command, timeout=45)
             result.check_returncode()
@@ -3593,7 +3661,9 @@ def _upgrade_from_github_sync() -> dict:
     except Exception as exc:
         log.warning("Git 更新未完成，尝试固定提交归档 (%s)", type(exc).__name__)
     if not upgraded_via:
-        response = requests.get(f"https://codeload.github.com/{REPO_SLUG}/tar.gz/{target}", timeout=60)
+        response = _github_update_get(
+            f"https://codeload.github.com/{REPO_SLUG}/tar.gz/{target}",
+            token=token, timeout=60)
         if response.status_code != 200:
             raise HTTPException(502, f"下载更新包失败 (HTTP {response.status_code})")
         with tarfile.open(fileobj=io.BytesIO(response.content), mode="r:gz") as archive:

@@ -34,6 +34,7 @@ with tempfile.TemporaryDirectory() as home:
         "这次没能生成成品：Muse 内置视频通道提示最近 7 天的视频生成额度已达上限。",
         "原因是视频生成额度已达上限：过去 7 天的视频 limit 已用完，系统提示稍后再试。",
         "Your video quota for the past 7 days has been reached.",
+        "Muse: You've reached your weekly video generation limit. Upgrade now to create more videos. Upgrade",
     ):
         assert is_quota(text), f"should detect quota exhaustion: {text}"
         assert not is_pending(text), f"quota reply must not be treated as pending: {text}"

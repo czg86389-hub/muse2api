@@ -1880,6 +1880,12 @@ class MuseEngine:
                 else:
                     refusal_last, refusal_stable = refusal, 0
                 if refusal_stable >= 4 and elapsed > 8.0:
+                    ref_probe = refusal_source or refusal
+                    if self._media_quota_exhausted(ref_probe):
+                        clean_ref = self._clean_model_text(ref_probe)
+                        if self._QUOTA_EXHAUSTED_WEEKLY_RE.search(ref_probe):
+                            raise MuseQuotaExhaustedError(f"视频周额度已耗尽（恢复时间未知）: {clean_ref}")
+                        raise MuseQuotaExhaustedError(f"账号视频/媒体额度已耗尽: {clean_ref}")
                     raise MuseModelRefusalError(f"模型未生成媒体，仅返回文本: {refusal}")
             else:
                 refusal_last, refusal_stable = "", 0
@@ -1934,6 +1940,12 @@ class MuseEngine:
                             if self._media_service_busy(cur_txt):
                                 raise MuseServiceBusyError(
                                     f"Muse 媒体服务暂时不可用（上游过载/503），本次未生成媒体: {clean}")
+                            if re.search(
+                                    r"This message couldn['’]t be displayed|"
+                                    r"\bScheduled\s+task\b|\bView\s+scheduled\s+task\b",
+                                    cur_txt, re.I):
+                                raise MuseGenerationError(
+                                    f"单账号返回异常或触发风控拦截（已切换账号重试）: {clean}")
                             raise MuseModelRefusalError(
                                 f"模型未生成媒体，仅返回文本: {clean}")
                     else:
@@ -2243,10 +2255,10 @@ class MuseEngine:
     # "视频服务那边暂时过载了（503）" / "视频生成服务暂时不可用" / "video service is overloaded".
     _SERVICE_BUSY_RE = re.compile(
         r"(?:\b50[234]\b|过载|超载|繁忙|拥挤|"
-        r"(?:服务|接口|后端|那边)[^。！？!?\n]{0,12}(?:暂时)?(?:不可用|无法使用|出错|返回(?:了)?(?:错误|不可用))|"
-        r"暂时不可用|暂不可用|服务端失败|返回了?服务器错误|"
+        r"(?:服务|接口|后端|那边)[^。！？!?\n]{0,16}(?:暂时)?(?:不可用|无法使用|无法确认结果|出错|返回(?:了)?(?:服务器)?(?:错误|不可用))|"
+        r"暂时不可用|暂不可用|(?:在)?服务端失败|返回(?:了)?服务器错误|"
         r"\boverload(?:ed)?\b|\btemporarily unavailable\b|\bservice unavailable\b|"
-        r"\b(?:service|server|backend)\b[^.\n]{0,40}\b(?:unavailable|down|busy|error)\b)",
+        r"\b(?:service|server|backend)\b[^.\n]{0,40}\b(?:unavailable|down|busy|error|failed)\b)",
         re.I)
     # Content/policy/region problems are not transient even if the reply also says "try again".
     _SERVICE_BUSY_EXCLUDE_RE = re.compile(

@@ -51,5 +51,36 @@ class VersionReportingTests(unittest.TestCase):
         self.assertEqual(cm.exception.status_code,502)
         self.assertFalse(marker.exists())
 
+    def test_github_proxy_prefix_and_update_proxy_and_token_guard(self):
+        seen=[]
+        def get(url,**kwargs):
+            seen.append((url,kwargs))
+            if url.startswith('https://gh-proxy.test/https://api.github.com/'):
+                # Simulate common gh-proxy deployments that block api.github.com with 403
+                return SimpleNamespace(status_code=403,raise_for_status=lambda:(_ for _ in ()).throw(RuntimeError('403')))
+            body={'version':'1.6.19'} if 'version.json' in url else [{'sha':'abcdef01234'*4,'commit':{'message':'feat','committer':{'date':'2026-12-23'}}}]
+            return SimpleNamespace(status_code=200,raise_for_status=lambda:None,json=lambda:body)
+        with patch.dict(os.environ,{
+            'GITHUB_PROXY_PREFIX':'https://gh-proxy.test/',
+            'GITHUB_UPDATE_PROXY':'http://127.0.0.1:7890',
+            'GITHUB_TOKEN':'',
+            'MUSE2API_BUILD_SHA':'1234567890',
+        }),patch.object(app,'_read_local_version',return_value={'version':'1.6.18'}),patch('requests.get',side_effect=get):
+            result=app._check_update_sync(force=True)
+        self.assertEqual(result['remote_version'],'1.6.19')
+        self.assertTrue(any(u.startswith('https://gh-proxy.test/https://raw.githubusercontent.com/') for u,_ in seen),seen)
+        self.assertTrue(any(u=='https://api.github.com/repos/czg86389-hub/muse2api/commits' for u,_ in seen),seen)
+        self.assertTrue(all(kw.get('proxies')=={'http':'http://127.0.0.1:7890','https':'http://127.0.0.1:7890'} for _,kw in seen))
+
+        # When GITHUB_TOKEN is set without allow-token opt-in, public mirror prefix must be skipped
+        seen.clear()
+        with patch.dict(os.environ,{
+            'GITHUB_PROXY_PREFIX':'https://gh-proxy.test/',
+            'GITHUB_TOKEN':'ghp_secret_token_do_not_leak',
+            'MUSE2API_BUILD_SHA':'1234567890',
+        }),patch.object(app,'_read_local_version',return_value={'version':'1.6.18'}),patch('requests.get',side_effect=get):
+            app._check_update_sync(force=True)
+        self.assertTrue(all(not u.startswith('https://gh-proxy.test/') for u,_ in seen),seen)
+
 
 if __name__=="__main__":unittest.main(verbosity=2)

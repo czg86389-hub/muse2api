@@ -1,19 +1,17 @@
 {
-  "version": "1.6.18",
-  "updated_at": "2026-12-22",
+  "version": "1.6.19",
+  "updated_at": "2026-12-23",
   "repo": "https://github.com/czg86389-hub/muse2api",
   "highlights": [
-    "1.6.18：修复视频仍在生成却被提前判定失败的问题。识别分段回复、延迟视频卡片和封面；仅收到真正的成片才成功，不在 420 秒时重复提交。",
-    "Docker 自动生成的密钥随 /app/data 持久化。旧版重建前请先在宿主机 .env 固定现有 MUSE2API_KEY；显式配置的密钥由部署环境管理。",
-    "区分周视频上限、剩余额度和文件大小限制。周额度耗尽时仅暂停视频调度，6 小时后允许复查，并不代表额度已恢复。修正重启后的 24 小时视频重复计数。",
-    "修复没有其他候选账号时重试卡住的问题；改善会话与输入框诊断，补充 OpenClaw 接入说明。",
-    "检查更新只读，请手动升级服务。浏览器扩展 1.0.3、油猴 1.1.2 不变；仍用旧版扩展的用户请在每个浏览器配置中分别升级。"
+    "1.6.19：参考图 8 MiB 内联预算自动预压缩与拒收快败（#92）+ 视频额度/异常换号增强（#92/#95/#97）+ 更新链路 GitHub 加速/代理支持（#99）。上传前按 Muse 输入框 8 MiB 总预算自动把超预算 PNG/WebP 公平预压缩为 JPEG，命中前端附件拒收弹窗时 1 秒内快败且不盲目换号。",
+    "视频稳定性与故障转移：修复单号触发周/7天视频额度上限时未继续换号的缺陷（自动冷却 7 天并切健康号出片，全池均冷却时 POST /v1/videos 直接快速返回 503）；模型宣称「成品好了」但逾 30 秒无媒体卡片、返回「This message couldn’t be displayed.」/「Scheduled task」或 30 秒「Still sending」未送达时均自动换号重试，且重试优先避开同代理出口。",
+    "更新链路可选加速与代理（#99）：新增 GITHUB_PROXY_PREFIX 与 GITHUB_UPDATE_PROXY（仅作用于版本检查与在线更新，不影响 Muse/Chromium 业务流量；配置 GITHUB_TOKEN 时默认禁止向第三方加速站转发凭据，镜像不可用自动回退直连）。",
+    "只需更新服务，浏览器扩展保持 1.0.3、油猴脚本保持 1.1.2 无需升级。"
   ],
   "highlights_en": [
-    "1.6.18: Wait for a real video after progress messages, delayed cards or posters. No resubmission at 420 seconds.",
-    "Docker-generated keys persist in /app/data. Before recreating an older container, pin the existing MUSE2API_KEY in the host .env. Explicit keys are managed by the deployment.",
-    "Distinguish weekly video limits from remaining quota and file size notices. Only video scheduling pauses; a retry after six hours does not imply a reset. Fix duplicate 24-hour counts after restarts.",
-    "Stop waiting when there is no alternate account. Improve login and composer diagnostics and add OpenClaw guidance.",
-    "Read-only update checks; upgrade the service manually. Extension 1.0.3 and userscript 1.1.2 are unchanged. Update older extensions in every browser profile."
+    "1.6.19: 8 MiB inline image budget pre-compression & fast-fail on composer rejection (#92) + video failover enhancements (#92/#95/#97) + optional GitHub updater mirror/proxy (#99). Fair-share pre-compresses oversized PNG/WebP batches to JPEG via FFmpeg and fast-fails (<1s) without pointless account rotation when Muse rejects an attachment.",
+    "Video failover & proxy diversity: fixes intra-task failover when an account hits its weekly/7-day video limit (7-day video-only cooldown + HTTP 503 fast-fail when all live accounts are cooling); retries on a different account (preferring a distinct proxy exit) when a completion claim mounts no media within 30s, on 'Still sending' gateway stalls, or on single-account 'This message couldn’t be displayed.' / 'Scheduled task' anomalies.",
+    "Updater mirror/proxy options (#99): adds GITHUB_PROXY_PREFIX and GITHUB_UPDATE_PROXY scoped strictly to GitHub update checks and upgrades, with automatic token leak protection and direct fallback.",
+    "Update the service only; browser extension 1.0.3 and userscript 1.1.2 are unchanged."
   ]
 }
