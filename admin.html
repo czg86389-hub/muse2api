@@ -2750,7 +2750,11 @@ async function addAccount(fromManual){
     else toast(`成功导入 ${r.count} 个账号`, 'ok');
     ckEl.value = ''; labelEl.value = '';
     loadPool();
-  }catch(e){ toast('导入失败：' + e.message, 'bad'); }
+  }catch(e){
+    // 请求失败后立即重新读取后端，避免页面继续显示旧的账号数量。
+    await loadPool();
+    toast('导入失败：' + e.message, 'bad');
+  }
 }
 
 async function testAcc(id){
