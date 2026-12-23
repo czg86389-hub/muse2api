@@ -1946,6 +1946,7 @@ class MuseEngine:
                                     f"Muse 媒体服务暂时不可用（上游过载/503），本次未生成媒体: {clean}")
                             if re.search(
                                     r"This message couldn['’]t be displayed|"
+                                    r"Message formatting couldn['’]t load|"
                                     r"\bScheduled\s+task\b|\bView\s+scheduled\s+task\b",
                                     cur_txt, re.I):
                                 raise MuseGenerationError(
@@ -2182,7 +2183,7 @@ class MuseEngine:
         r"配额|额度|限额|积分|上限|不支持|不允许|未获授权|拒绝|抱歉|违规|政策|安全|地区|国家|"
         r"无法|不能|未能|提示词|脚本|清单|计划|定时任务|自动重试|"
         r"quota|credits?\b|limit\s+reached|not\s+allowed|not\s+supported|\bpolicy\b|refus\w*|"
-        r"scheduled\s+task|this message couldn['’]t be displayed|"
+        r"scheduled\s+task|this message couldn['’]t be displayed|message formatting couldn['’]t load|"
         r"\bregion\b|\bcountry\b|\bsorry\b|\bunable\b|\bcannot\b|\bfailed\b|[？?]",
         re.I,
     )
@@ -2198,7 +2199,7 @@ class MuseEngine:
     _MEDIA_NEGATED_RE = re.compile(
         r"[?？]\s*$|(?:生成|撰写|制作)(?:了)?(?:视频|图片|图像)?(?:提示词|文案|脚本|清单|计划|标题)|"
         r"\b(?:generating|creating)\s+(?:(?:a|the|your|video|image)\s+){0,3}(?:prompt|script|plan|outline)\b|"
-        r"(?:scheduled\s+task|定时任务|自动重试|this message couldn['’]t be displayed)|"
+        r"(?:scheduled\s+task|定时任务|自动重试|this message couldn['’]t be displayed|message formatting couldn['’]t load)|"
         r"(?:不支持|不允许|未获授权|违规|not allowed|not supported|refused)|"
         r"(?:未|没(?:有)?|无法|不能|未能)[^。！？!?\n]{0,16}(?:生成|制作|提供|完成|交付)|"
         r"(?:生成|制作|渲染|处理)[^。！？!?\n]{0,12}(?:失败|未成功)|"

@@ -642,6 +642,7 @@ class VideoRequest(BaseModel):
     prompt: str
     model: str = "muse-video"
     duration: int | None = None
+    seconds: int | None = None
     # edit：按要求修改参考视频（不续拍）；extend：接着参考视频结尾往下拍；不填按描述自动判断
     video_mode: str | None = None
     size: str | None = None
@@ -1176,6 +1177,23 @@ def video_seconds(duration: int | None) -> int:
     return max(VIDEO_MIN_SECONDS, min(VIDEO_MAX_SECONDS, value))
 
 
+def default_video_timeout(duration: int | None, configured_timeout: int | None = None) -> int:
+    """按请求秒数动态分配单段视频生成时限（未显式传 req.timeout 时生效）：
+    - <=12s 短段：至少 420s（7 分钟），卡单快速换号；
+    - 13~20s 中段：至少 600s（10 分钟）；
+    - 21~30s 长段：至少 840s（14 分钟），避免 30s + 多参考图在 7~10 分钟渲染冲线前被误杀。
+    若管理员在环境变量显式把 MUSE2API_VIDEO_TIMEOUT 设得更高，则取两者较大值。"""
+    sec = video_seconds(duration)
+    if sec <= 12:
+        tier = 420
+    elif sec <= 20:
+        tier = 600
+    else:
+        tier = 840
+    base = int(configured_timeout or 0)
+    return max(tier, base) if base > 420 else tier
+
+
 def video_mode_instruction(mode: str | None, kinds: list[str]) -> str:
     """有参考视频时说明它的用途。官方指南：编辑要写明 Edit @Video1, do not continue it，否则常被当成续拍。"""
     if "video" not in kinds:
@@ -1200,7 +1218,7 @@ def build_video_prompt(r: VideoRequest, kinds: list[str] | None = None) -> str:
     user_prompt = r.prompt.strip()
     ar = (r.aspect_ratio or "").strip().lower()
     sz = (r.size or "").strip().lower()
-    dur = video_seconds(r.duration)
+    dur = video_seconds(r.duration if r.duration is not None else r.seconds)
     ratio = video_ratio(r.aspect_ratio, r.size)
     refs = _video_references(r)
     has_ref = bool(refs)
@@ -1983,7 +2001,8 @@ async def create_video(req: VideoRequest, _=Depends(auth)):
         ref_images, kinds = videos_first(ref_images, kinds)
 
     prompt = build_video_prompt(req, kinds)
-    timeout = req.timeout or CFG.video_timeout
+    req_dur = req.duration if req.duration is not None else req.seconds
+    timeout = req.timeout or default_video_timeout(req_dur, CFG.video_timeout)
     task = store.create_task("video", req.prompt)
     store.update_task(task["id"], api_prompt=prompt, queue_elapsed=0.0)
 

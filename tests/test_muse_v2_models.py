@@ -79,6 +79,18 @@ def main():
         assert refs == ["vid", "img", "aud"] and kinds == ["video", "image", "audio"]
         print("PASS: video_mode edit / extend instructions and video-first ordering")
 
+        # 6. duration-aware tiered default video timeout
+        assert app.default_video_timeout(None, 420) == 420
+        assert app.default_video_timeout(10, 420) == 420
+        assert app.default_video_timeout(12, 420) == 420
+        assert app.default_video_timeout(15, 420) == 600
+        assert app.default_video_timeout(20, 420) == 600
+        assert app.default_video_timeout(25, 420) == 840
+        assert app.default_video_timeout(30, 420) == 840
+        assert app.default_video_timeout(10, 900) == 900
+        assert "时长严格为 20 秒" in app.build_video_prompt(V(prompt="x", seconds=20))
+        print("PASS: duration-aware tiered video timeouts (420s / 600s / 840s)")
+
 
 if __name__ == "__main__":
     main()
