@@ -870,7 +870,7 @@ def build_image_prompt(r: ImageRequest, kinds: list[str] | None = None) -> str:
         parts = [f"基于我本次上传附带的参考素材（{_describe_kinds(kinds)}；{_reference_legend(kinds)}；"
                  f"只使用本次上传的这些附件，各附件的用途以下面的描述为准）"
                  f"进行生图/编辑，输出一张图片：{r.prompt.strip()}"]
-    elif len(refs) > 1 and _REFERENCE_TOKEN.search(r.prompt):
+    elif has_ref and _REFERENCE_TOKEN.search(r.prompt):
         parts = [f"基于我本次上传附带的参考图片（{_reference_legend(kinds)}）进行生图/编辑：{r.prompt.strip()}"]
     elif has_ref:
         parts = [f"基于我本次上传附带的参考图片进行生图/编辑：{r.prompt.strip()}"]
@@ -896,6 +896,8 @@ def build_image_prompt(r: ImageRequest, kinds: list[str] | None = None) -> str:
 
     if has_ref and "image" in kinds:
         parts.append("【纯净画面要求】：彻底清除并去除参考图中的所有文字、水印、签名、角标及Logo标记（clean image without any watermark, text, or logo），输出绝对纯净无字画面")
+
+    parts.append("【直出要求】：请直接按上述要求一次生成并交付成品图片，严禁在生图前停下来核对细节冲突、反问定版或只输出版式选项等我确认")
 
     if r.extra:
         parts.append(r.extra)
@@ -1229,10 +1231,11 @@ def build_video_prompt(r: VideoRequest, kinds: list[str] | None = None) -> str:
             f"基于我本次上传的参考素材（{_describe_kinds(kinds)}）生成视频"
             f"（{_reference_legend(kinds)}；只使用本次上传的这些附件，严禁使用历史素材；"
             "各附件的用途以下面的描述为准）")
-    elif len(refs) > 1 and _REFERENCE_TOKEN.search(user_prompt):
+    elif has_ref and _REFERENCE_TOKEN.search(user_prompt):
         reference_instruction = (
             f"基于我本次上传的 {len(refs)} 张参考图片生成视频（{_reference_legend(kinds)}；"
-            "各图片的用途以下面的描述为准，未说明时以第一张作为主要起始画面；严禁使用历史图片或其他图像）")
+            "各图片的用途以下面的描述为准（按分镜安排出场时机，严禁强行把参考图当作第0秒第一帧；仅在完全未说明时以第一张作为起始参考）；"
+            "严禁使用历史图片或其他图像）")
     elif len(refs) > 1:
         reference_instruction = (
             f"基于我本次上传的 {len(refs)} 张参考图片生成视频（以第一张作为主要起始画面，"
@@ -1245,7 +1248,8 @@ def build_video_prompt(r: VideoRequest, kinds: list[str] | None = None) -> str:
     mode_note = video_mode_instruction(r.video_mode, kinds)
     if mode_note:
         reference_instruction = f"{reference_instruction}；{mode_note}"
-    gen_word = "图生视频" if all(k == "image" for k in kinds) else "视频"
+    has_ref_token = bool(has_ref and _REFERENCE_TOKEN.search(user_prompt))
+    gen_word = "视频" if (has_ref_token or not all(k == "image" for k in kinds)) else "图生视频"
     is_vertical = ratio == "9:16"
 
     parts = []
@@ -1273,8 +1277,12 @@ def build_video_prompt(r: VideoRequest, kinds: list[str] | None = None) -> str:
 
     # 2026-12-13 起 muse 助手在会话没有 MuseGate 视频连接时会先问「要不要改用内置通道」，
     # 没人回答就一直不出片。这里直接给出授权，避免每次都卡在确认环节（引擎仍会自动点选项兜底）。
-    parts.append("通道要求：请直接使用 Muse 内置通道按上述 brief 生成并交付成品视频文件，"
-                 "无需再向我确认通道或 MuseGate 连接，也不要只记待生成清单")
+    parts.append(
+        "通道要求：请直接使用 Muse 内置通道按上述 brief 立即生成并交付成品视频文件，"
+        "无需再向我确认通道或 MuseGate 连接，也不要只记待生成清单；"
+        "直出执行铁律：严禁在生成前停下来核对台词字速、首帧冲突或向我反问定版，严禁只输出修正版选项等我回复确认——"
+        "若个别镜头台词略密或参考图在中后段镜头出场，请自行按分镜剧本顺畅微调语速与画面衔接，必须直接一次生成并交付视频"
+    )
     if r.resolution:
         parts.append(f"画质规格：{r.resolution}")
     if r.extra:

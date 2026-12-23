@@ -108,6 +108,11 @@ with tempfile.TemporaryDirectory() as home:
     assert "[视频1] / @Video1 是第 1 个附件（视频）" in image_prompt
     image_tokens = app.build_image_prompt(app.ImageRequest(prompt="[图1] 穿上 [图2] 的衣服", images=["a", "b"]), ["image", "image"])
     assert "附件对照：[图1] / @Image1 是第 1 个附件（图片），[图2] / @Image2 是第 2 个附件（图片）" in image_tokens
+    single_token_vid = app.build_video_prompt(app.VideoRequest(prompt="镜头4展示[图1]", images=["a"]), ["image"])
+    assert "[图1] / @Image1 是第 1 个附件（图片）" in single_token_vid and "第一帧参考图" not in single_token_vid
+    assert "直出执行铁律" in single_token_vid
+    single_token_img = app.build_image_prompt(app.ImageRequest(prompt="将 [图1] 置于展台", images=["a"]), ["image"])
+    assert "[图1] / @Image1 是第 1 个附件（图片）" in single_token_img and "【直出要求】" in single_token_img
     legacy = app.build_video_prompt(app.VideoRequest(prompt="x", image="i"))
     assert "第一帧参考图" in legacy
     print("PASS: ordered media fields, count limit and media-aware prompts")

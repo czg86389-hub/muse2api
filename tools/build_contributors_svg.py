@@ -46,6 +46,10 @@ CONTRIBUTORS = [
     ("blueslmj", 7278262),
     ("aier2023", 142058098),
     ("shixiawuheng", 133436357),
+    ("ken73666", 202535628),
+    ("IWGUA", 314428331),
+    ("silence-wanglk", 58325613),
+    ("yanghehed", 203122046),
 ]
 
 

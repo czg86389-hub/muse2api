@@ -128,6 +128,31 @@ with tempfile.TemporaryDirectory(prefix='muse-viewer-test-', dir=Path.home(), ig
         engine._full_image_src = lambda a, timeout=2.0: module.MuseEngine._full_image_src(engine, a, timeout)
         res = engine._generate_attached('apple', 'image', time.monotonic() + 30, None, None, set())
         ok((res['w'], res['h']) == (498, 664) and os.path.getsize(res['path']) > 0, 'without a viewer the thumbnail is still delivered')
+
+        # 8. Issue #100: multi-reference user bubble (1024x1024 area > 1344x752 result) is never picked by viewer
+        REF_A, REF_B, GEN_WIDE = png(1024, 1024, (240, 10, 10)), png(1024, 1024, (250, 20, 20)), png(1344, 752, (20, 220, 60))
+        def fake_send_multi_ref(prompt):
+            page.js("""document.body.innerHTML=`
+              <div class="group/msg">
+                <button><img src="%s"></button>
+                <button><img src="%s"></button>
+              </div>
+              <div data-testid="hatch-chat-attachment-presentation-image">
+                <button aria-label="Open generated image" id="open"><img src="%s"></button>
+              </div>`;
+              document.getElementById('open').addEventListener('click',function(){
+                setTimeout(function(){document.body.insertAdjacentHTML('beforeend','<div role="dialog" id="viewer"><img src="%s"></div>');},700);
+              });
+              document.addEventListener('keydown',function(e){if(e.key==='Escape'){var d=document.getElementById('viewer');if(d)d.remove();}});
+            """ % (REF_A, REF_B, THUMB, GEN_WIDE))
+            return 'clicked'
+        engine._send = fake_send_multi_ref
+        engine._full_image_src = lambda a, timeout=8.0: module.MuseEngine._full_image_src(engine, a, timeout)
+        page.js('document.body.innerHTML="";')
+        res = engine._generate_attached('inpaint', 'image', time.monotonic() + 30, None, None, set())
+        saved = open(res['path'], 'rb').read()
+        ok((res['w'], res['h']) == (1344, 752) and struct.unpack('>II', saved[16:24]) == (1344, 752),
+           'multi-reference 1024x1024 user previews never hijack 1344x752 dialog result (#100)')
     finally:
         try:
             engine.stop()

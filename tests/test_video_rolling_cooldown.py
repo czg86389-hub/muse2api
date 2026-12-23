@@ -242,4 +242,15 @@ with tempfile.TemporaryDirectory() as home:
     assert app.store.pick_account(preferred_id=a1["id"], rotate=False, kind="image", record_use=False)["id"] == a1["id"]
     assert app.store.pick_account(kind="video", record_use=False) is None
     print("PASS: repeated startup de-duplication, same-second jobs and 7-day weekly video-only pause")
+    # 10. Issue #102 & PR #101: video_daily_budget_exhausted 7-day text + weekly_reset snapshot timestamp
+    msg_102 = "video_daily_budget_exhausted — Your video limit for the last 7 days has been reached. Please try again later."
+    assert app.MuseEngine._media_quota_exhausted(msg_102), "Issue #102 message must be detected as quota exhaustion"
+    assert app.MuseEngine._QUOTA_EXHAUSTED_WEEKLY_RE.search(msg_102), "Issue #102 message must match weekly/7-day quota regex"
+    import datetime as _dt
+    future_dt = (_dt.datetime.now() + _dt.timedelta(days=2)).replace(hour=0, minute=0, second=0, microsecond=0)
+    app.store.clear_video_cooldown(a1["id"])
+    a1_obj["quota"] = {"weekly_reset": future_dt.strftime("%b %d, %Y")}
+    until_snap = app.store.mark_video_cooldown(a1["id"], msg_102, mode="quota")
+    assert abs(until_snap - int(future_dt.timestamp())) <= 5, (until_snap, int(future_dt.timestamp()))
+    print("PASS: Issue #102 video_daily_budget_exhausted weekly detection and PR #101 weekly_reset timestamp")
 print("ALL VIDEO ROLLING COOLDOWN TESTS PASSED!")

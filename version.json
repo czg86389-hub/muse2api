@@ -1,17 +1,17 @@
 {
-  "version": "1.6.19",
+  "version": "1.6.20",
   "updated_at": "2026-12-23",
   "repo": "https://github.com/czg86389-hub/muse2api",
   "highlights": [
-    "1.6.19：参考图 8 MiB 内联预算自动预压缩与拒收快败（#92）+ 视频额度/异常换号增强（#92/#95/#97）+ 更新链路 GitHub 加速/代理支持（#99）。上传前按 Muse 输入框 8 MiB 总预算自动把超预算 PNG/WebP 公平预压缩为 JPEG，命中前端附件拒收弹窗时 1 秒内快败且不盲目换号。",
-    "视频稳定性与故障转移：修复单号触发周/7天视频额度上限时未继续换号的缺陷（自动冷却 7 天并切健康号出片，全池均冷却时 POST /v1/videos 直接快速返回 503）；模型宣称「成品好了」但逾 30 秒无媒体卡片、返回「This message couldn’t be displayed.」/「Scheduled task」或 30 秒「Still sending」未送达时均自动换号重试，且重试优先避开同代理出口。",
-    "更新链路可选加速与代理（#99）：新增 GITHUB_PROXY_PREFIX 与 GITHUB_UPDATE_PROXY（仅作用于版本检查与在线更新，不影响 Muse/Chromium 业务流量；配置 GITHUB_TOKEN 时默认禁止向第三方加速站转发凭据，镜像不可用自动回退直连）。",
+    "1.6.20：修复多参考图生图/编辑误返参考图或等待超时（#100）+ 单图 [图1]/@Image1 非首帧角色对照与视频/生图强制直出免反问 + 视频轮询选号与周额度真实重置时间冷却（#101/#102）+ 管理台与 Windows 稳定性修复（#103/#104）。",
+    "多参考图查看器隔离与单图标签修复：图片查看器取原图严格限定在弹窗内并排除打开前已挂载的用户气泡参考图，防止 1024x1024 参考图抢占成品或误拉黑真缩略图导致超时（#100）；提示词携带 [图1]/@Image1 时单图也自动生成附件对照而不再强绑第 0 秒首帧，并禁止助手在生成前因台词字速或细节差异停工反问定版。",
+    "视频公平轮转与额度识别（#101/#102）：视频选号改为「最久未用优先（近似轮询），24h 成片数次之」，避免 0 成功异常号粘滞吸单；周额度冷却优先采用账号额度快照的真实 weekly_reset 时间；补齐 video_daily_budget_exhausted 过去 7 天限额报错识别；合入 Windows Git 子进程无黑窗（#103）与导号失败刷新池列表（#104）。",
     "只需更新服务，浏览器扩展保持 1.0.3、油猴脚本保持 1.1.2 无需升级。"
   ],
   "highlights_en": [
-    "1.6.19: 8 MiB inline image budget pre-compression & fast-fail on composer rejection (#92) + video failover enhancements (#92/#95/#97) + optional GitHub updater mirror/proxy (#99). Fair-share pre-compresses oversized PNG/WebP batches to JPEG via FFmpeg and fast-fails (<1s) without pointless account rotation when Muse rejects an attachment.",
-    "Video failover & proxy diversity: fixes intra-task failover when an account hits its weekly/7-day video limit (7-day video-only cooldown + HTTP 503 fast-fail when all live accounts are cooling); retries on a different account (preferring a distinct proxy exit) when a completion claim mounts no media within 30s, on 'Still sending' gateway stalls, or on single-account 'This message couldn’t be displayed.' / 'Scheduled task' anomalies.",
-    "Updater mirror/proxy options (#99): adds GITHUB_PROXY_PREFIX and GITHUB_UPDATE_PROXY scoped strictly to GitHub update checks and upgrades, with automatic token leak protection and direct fallback.",
+    "1.6.20: Fixes multi-reference image edit returning reference images or timing out (#100) + single-image [图1]/@Image1 non-first-frame legend & direct-generation rule + fair LRU video rotation & real weekly_reset cooldown (#101/#102) + Windows & admin UI fixes (#103/#104).",
+    "Multi-reference lightbox isolation & single-reference tags: scopes full-size image extraction strictly to newly mounted dialog images (excluding pre-existing user-bubble reference previews so 1024x1024 inputs never hijack results or blacklist the generated card into timeout, #100); honors [图1]/@Image1 legends even for 1-image prompts without forcing frame-0 I2V, and instructs Muse to generate directly without pausing to ask for script/speech-rate confirmation.",
+    "Fair video rotation & quota detection (#101/#102): orders video account selection by least-recently-used first (preventing 0-success accounts from monopolizing jobs), cools weekly-exhausted accounts until their parsed weekly_reset timestamp when available, recognizes video_daily_budget_exhausted 7-day limit codes, hides git console flashes under pythonw.exe on Windows (#103), and refreshes the pool table on import error (#104).",
     "Update the service only; browser extension 1.0.3 and userscript 1.1.2 are unchanged."
   ]
 }

@@ -255,7 +255,7 @@ class Store:
     )
     _QUOTA_TEXT_RE = re.compile(
         r"额度已达|达(?:到)?[^。！？!?\n]{0,16}上限|额度[^。！？!?\n]{0,12}(?:耗尽|用完|用尽|上限|已满|不足)|"
-        r"限额|耗尽|用完|limit\s*(?:reached|已用完|用完)|quota\s*(?:exhausted|exceeded|reached)",
+        r"限额|耗尽|用完|budget_exhausted|limit\s*(?:reached|已用完|用完)|quota\s*(?:exhausted|exceeded|reached)",
         re.I,
     )
 

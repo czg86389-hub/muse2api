@@ -38,6 +38,16 @@ Upload one product photo and get talking-head sales videos, story-style ad short
 ---
 
 
+## v1.6.20 升级事项
+
+- **修复多参考图编辑误返参考原图或等待超时（#100）**：图片查看器（`_full_image_src`）取原图时先快照打开前页面已有的全部 `<img>` 地址，并严格限定只读取 `[role=dialog]` 弹窗内新挂载的原图（排除用户上传气泡 `group/msg` 等区域），彻底解决双参考图局部重绘时 `1024x1024` 标注参考图抢占成品、以及三参考图命中上传哈希后误把真缩略图拉黑导致等待超时的问题；若查看器异常命中参考图哈希，自动回退读取当前结果卡片而不拉黑成品。
+- **单图 `[图1]` / `@Image1` 角色对照与强制直出免反问**：当提示词包含 `[图1]` / `@Image1` 标记时，即便只上传 **1 张**参考图也自动输出附件角色对照，不再强行套用「必须作为第 0 秒起始第一帧」指令（避免商品在中后段镜头出场时与开场分镜冲突；无标记的普通单图仍保持首帧图生视频）；视频与生图提示词同步加固「直出执行铁律」，禁止 Muse 助手在出片前因台词字速或细微设定差异停下来反问等定版。
+- **视频公平轮询选号、周重置时间冷却与新限额码识别（#101、#102）**：视频选号排序改为「避开失败代理 → 最久未用（`last_used`） → 24h 成片数最少」，防止单个未出片异常号因 `24h视频: 0条` 反复粘滞吸单（#101）；周/7 天视频限额冷却优先解析账号额度快照中的真实 `weekly_reset` 日期（无快照时回退 7 天冷却）；补齐 `video_daily_budget_exhausted — Your video limit for the last 7 days has been reached.` 识别并自动冷却换号（#102）。
+- **Windows 无黑窗检查与管理台导号体验优化（#103、#104）**：Windows 下由 `pythonw.exe` 运行时为后台 Git 子进程附加 `CREATE_NO_WINDOW`，消除版本检查弹窗闪烁（#103）；管理台导入账号请求报错后自动重拉账号池与统计，避免部分写入或响应丢失时页面停留在旧数量（#104）。**只需更新服务，浏览器扩展（1.0.3）与油猴脚本（1.1.2）无需升级。**
+
+**English:** v1.6.20 scopes full-size lightbox image extraction strictly to newly mounted dialog images so multi-reference user previews never hijack results or blacklist the generated thumbnail into timeout (#100); enables `[图1]` / `@Image1` attachment legends for single-image prompts without forcing frame-0 I2V and forbids pre-generation editorial confirmation pauses; switches video account scheduling to least-recently-used round-robin, cools weekly-exhausted accounts until their parsed `weekly_reset` date when available (#101), and detects `video_daily_budget_exhausted` 7-day limit messages for instant failover (#102); plus hides background Git console flashes under `pythonw.exe` on Windows (#103) and refreshes the account pool after import errors (#104). Update the service only; extension (`1.0.3`) and userscript (`1.1.2`) are unchanged.
+
+
 ## v1.6.19 升级事项
 
 - **参考图 8 MiB 内联预算预压缩与上传拒收秒级快败（#92）**：适配 `muse.ai` 输入框多图共享 8 MiB 内联总预算限制（超预算 WebP/大图会被前端直接拒收），上传前通过 FFmpeg 按 7 MiB 安全预算公平分配并自动预转码为 JPEG；捕获输入框附件拒收提示（`too large to attach` 等）时 1 秒内立即返回 `MuseAttachmentRejectedError`，不再空等 60 秒或无意义切换第二账号重传。
