@@ -3577,6 +3577,9 @@ def _git(args: list[str], timeout: int = 30):
     import subprocess
     env = dict(os.environ)
     env["GIT_TERMINAL_PROMPT"] = "0"
+    # Windows 下服务由 pythonw.exe 运行，Git 子进程也必须显式隐藏窗口，
+    # 否则后台检查提交状态时会短暂弹出黑色终端窗口。
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
     return subprocess.run(
         ["git", "-c", f"safe.directory={BASE_DIR}", *args],
         cwd=BASE_DIR,
@@ -3584,6 +3587,7 @@ def _git(args: list[str], timeout: int = 30):
         text=True,
         timeout=timeout,
         env=env,
+        creationflags=creationflags,
     )
 
 
