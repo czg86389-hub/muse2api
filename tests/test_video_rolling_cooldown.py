@@ -78,8 +78,8 @@ with tempfile.TemporaryDirectory() as home:
             a["last_used"] = now - 10  # Most recently used, yet lowest 24h count.
 
     picked = app.store.pick_account(kind="video", record_use=False)
-    assert picked["id"] == a3["id"], f"expected lowest-24h-count account {a3['id']}, got {picked['id']}"
-    print("PASS: video scheduler prefers lowest 24h completed video count")
+    assert picked["id"] == a1["id"], f"expected least-recently-used account {a1['id']}, got {picked['id']}"
+    print("PASS: video scheduler prefers least-recently-used account (round-robin)")
 
     # 3. Rolling cooldown duration calculation & escalation.
     until1 = app.store.mark_video_cooldown(a1["id"], "滚动 24 小时视频额度已耗尽", mode="quota")
@@ -104,6 +104,8 @@ with tempfile.TemporaryDirectory() as home:
     assert app.store.clear_video_cooldown(a2["id"]) is True
     assert app.store.clear_video_cooldown(a1["id"]) is True
     # Reset a1 timestamps to 0 so we can test intra-task failover deterministically.
+    # First attempt must land on a1 ("one"); exhausted account is cooled and
+    # excluded, so failover picks a2 ("two").
     for a in app.store.accounts:
         a["video_timestamps"] = []
         a["last_used"] = 0.0

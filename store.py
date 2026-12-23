@@ -1,6 +1,7 @@
 """账号池与任务存储（JSON 落盘，原子写）。"""
 from __future__ import annotations
 
+import datetime as _dt
 import json
 import os
 import re
@@ -288,6 +289,29 @@ class Store:
         cleaned = sorted(int(x) for x in raw if isinstance(x, (int, float)) and int(x) > cutoff)
         return cleaned
 
+    @staticmethod
+    def _weekly_reset_ts(acc: dict) -> int:
+        """Parse the account quota snapshot's weekly reset date to a timestamp."""
+        quota = acc.get("quota") or {}
+        text = str(quota.get("weekly_reset") or "").strip()
+        if not text:
+            return 0
+        text = text.rstrip(".")
+        now_dt = _dt.datetime.now()
+        fmts = ("%b %d, %Y", "%B %d, %Y", "%b %d", "%B %d",
+                "%Y-%m-%d", "%Y/%m/%d", "%m-%d", "%m/%d")
+        for fmt in fmts:
+            try:
+                parsed = _dt.datetime.strptime(text, fmt)
+            except ValueError:
+                continue
+            if "%Y" not in fmt:
+                parsed = parsed.replace(year=now_dt.year)
+                if (now_dt - parsed).days > 1:
+                    parsed = parsed.replace(year=now_dt.year + 1)
+            return int(parsed.timestamp())
+        return 0
+
     def is_video_cooling(self, acc: dict, now: float | None = None) -> bool:
         cur = now if now is not None else time.time()
         return (acc.get("video_cooldown_until") or 0) > cur
@@ -350,7 +374,12 @@ class Store:
                 elif is_weekly:
                     streak = int(a.get("video_quota_streak") or 0) + 1
                     a["video_quota_streak"] = streak
-                    until = now + self.VIDEO_WEEKLY_COOLDOWN_SEC
+                    reset_ts = self._weekly_reset_ts(a)
+                    if reset_ts and reset_ts > now:
+                        until = max(now + self.VIDEO_QUOTA_MIN_COOLDOWN,
+                                    min(reset_ts, now + self.VIDEO_WEEKLY_COOLDOWN_SEC))
+                    else:
+                        until = now + self.VIDEO_WEEKLY_COOLDOWN_SEC
                 elif mode == "quota":
                     streak = int(a.get("video_quota_streak") or 0) + 1
                     a["video_quota_streak"] = streak
@@ -575,8 +604,8 @@ class Store:
             if is_video:
                 candidates.sort(key=lambda a: (
                     1 if (avoid_p and self._account_proxy_key(a) in avoid_p) else 0,
-                    len(self._prune_video_ts(a, now)),
                     a.get("last_used") or 0.0,
+                    len(self._prune_video_ts(a, now)),
                     a.get("use_count") or 0,
                 ))
             else:
