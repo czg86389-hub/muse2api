@@ -350,6 +350,7 @@ class Store:
                     vts.append(now)
                     a["video_timestamps"] = vts
                     a["video_cooldown_until"] = 0
+                    a["video_cooldown_set_at"] = 0
                     a["video_cooldown_reason"] = ""
                     a["video_quota_streak"] = 0
                     a["video_timeout_streak"] = 0
@@ -402,6 +403,7 @@ class Store:
                         until = now + self.VIDEO_TIMEOUT_SHORT_COOLDOWN
 
                 a["video_cooldown_until"] = int(until)
+                a["video_cooldown_set_at"] = now
                 a["video_cooldown_reason"] = (reason or "")[:200]
                 wake_str = self.format_cooldown_wake(int(until), now)
                 if mode == "region":
@@ -426,6 +428,7 @@ class Store:
             for a in self.accounts:
                 if a["id"] == aid:
                     a["video_cooldown_until"] = 0
+                    a["video_cooldown_set_at"] = 0
                     a["video_cooldown_reason"] = ""
                     a["video_quota_streak"] = 0
                     a["video_timeout_streak"] = 0
@@ -506,6 +509,7 @@ class Store:
                         until = fts + self.VIDEO_WEEKLY_COOLDOWN_SEC
                         if until > now and cur_until < until - 60:
                             a["video_cooldown_until"] = int(until)
+                            a["video_cooldown_set_at"] = fts
                             a["video_cooldown_reason"] = err_txt[:200]
                             a["video_quota_streak"] = max(1, int(a.get("video_quota_streak") or 0))
                             wake_str = self.format_cooldown_wake(int(until), now)
@@ -527,18 +531,21 @@ class Store:
                                 changed = True
 
                 # 若账号自身已记录 7 天限额冷却原因（例如任务内换号成功未落入 tasks.json 失败项），
-                # 且旧版本只给了 <=6h 冷却，则升级补足至 7 天。
+                # 且旧版本只给了 <=6h 短冷却，则仅在未过期短冷却上升级补足一次至 7 天。
+                # 绝不能使用保活/生图不断刷新的 checked_at 去顺延已生效的 7 天冷却或复活已过期冷却。
                 saved_reason = str(a.get("video_cooldown_reason") or "")
-                checked_at = int(a.get("checked_at") or 0)
-                if (saved_reason and self.is_weekly_video_quota_reason(saved_reason)
+                cooldown_at = int(a.get("video_cooldown_set_at") or a.get("checked_at") or 0)
+                is_legacy_short = (cur_until == 0) or (now < cur_until <= now + self.VIDEO_QUOTA_MAX_COOLDOWN)
+                if (is_legacy_short and saved_reason and self.is_weekly_video_quota_reason(saved_reason)
                         and self._QUOTA_TEXT_RE.search(saved_reason)
-                        and checked_at > cleared_at and now - checked_at <= self.VIDEO_WEEKLY_COOLDOWN_SEC):
-                    # 若在 checked_at 之后有成功视频，说明额度已恢复，不重复冷却
+                        and cooldown_at > cleared_at and now - cooldown_at <= self.VIDEO_WEEKLY_COOLDOWN_SEC):
+                    # 若在 cooldown_at 之后有成功视频，说明额度已恢复，不重复冷却
                     newest_ok = max(merged) if merged else 0
-                    if newest_ok <= checked_at:
-                        until = checked_at + self.VIDEO_WEEKLY_COOLDOWN_SEC
+                    if newest_ok <= cooldown_at:
+                        until = cooldown_at + self.VIDEO_WEEKLY_COOLDOWN_SEC
                         if until > now and cur_until < until - 60:
                             a["video_cooldown_until"] = int(until)
+                            a["video_cooldown_set_at"] = cooldown_at
                             a["video_quota_streak"] = max(1, int(a.get("video_quota_streak") or 0))
                             wake_str = self.format_cooldown_wake(int(until), now)
                             a["note"] = f"⏳ 视频7天额度冷却至 {wake_str}（24h已出 {len(merged)} 条）: {saved_reason[:130]}"
@@ -637,7 +644,7 @@ class Store:
                         # ponytail: 只信实际 Cookie 到期时间或原导入锚点，不凭检测成功虚推 48h。
                         a["expires_at"] = account_expiry(
                             a.get("cookies_exp"), a.get("expiry_anchor") or a.get("created_at"))
-                    if note:
+                    if note and not (self.is_video_cooling(a, now_ts) and (a.get("note") or "").startswith("⏳ 视频")):
                         a["note"] = note[:300]
                     a["checked_at"] = now_ts
             _write(self.cfg.accounts_file, self.accounts)

@@ -253,4 +253,33 @@ with tempfile.TemporaryDirectory() as home:
     until_snap = app.store.mark_video_cooldown(a1["id"], msg_102, mode="quota")
     assert abs(until_snap - int(future_dt.timestamp())) <= 5, (until_snap, int(future_dt.timestamp()))
     print("PASS: Issue #102 video_daily_budget_exhausted weekly detection and PR #101 weekly_reset timestamp")
+
+    # 11. Keepalive/mark bumping checked_at + restart must NEVER extend or resurrect weekly cooldowns!
+    app.store.clear_video_cooldown(a1["id"])
+    a1_obj = app.store.get_account(a1["id"])
+    a1_obj["quota"] = {}
+    a1_obj["video_timestamps"] = []
+    app.store.tasks = {}
+    # Simulate a 7-day cooldown triggered 4 days ago (3 days remaining)
+    four_days_ago = now - 4 * 86400
+    expected_until = four_days_ago + 7 * 86400
+    a1_obj["video_cooldown_until"] = expected_until
+    a1_obj["video_cooldown_set_at"] = four_days_ago
+    a1_obj["video_cooldown_reason"] = "账号视频/媒体额度已耗尽: 过去 7 天的视频 limit 已用完"
+    a1_obj["note"] = "⏳ 视频7天额度冷却至 12-26 00:00（24h已出 0 条）: 过去 7 天的视频 limit 已用完"
+    a1_obj["checked_at"] = four_days_ago
+    # Keepalive runs today (bumps checked_at to now)
+    app.store.touch_keepalive(a1["id"], ok=True, note="会话正常 (VM: UNKNOWN)")
+    assert a1_obj["checked_at"] >= now - 5
+    assert a1_obj["note"].startswith("⏳ 视频"), f"keepalive should preserve active video cooldown note: {a1_obj['note']}"
+    # Restart runs seed_video_history_from_tasks(): cooldown_until must stay strictly unchanged!
+    app.store.seed_video_history_from_tasks()
+    assert a1_obj["video_cooldown_until"] == expected_until, (a1_obj["video_cooldown_until"], expected_until)
+    # Even when the 7-day cooldown has naturally expired (past until), keepalive + restart must NOT resurrect it!
+    a1_obj["video_cooldown_until"] = now - 60
+    a1_obj["video_cooldown_set_at"] = 0  # even for legacy accounts without video_cooldown_set_at
+    a1_obj["checked_at"] = now
+    app.store.seed_video_history_from_tasks()
+    assert a1_obj["video_cooldown_until"] == now - 60, f"expired cooldown was resurrected: {a1_obj['video_cooldown_until']}"
+    print("PASS: keepalive + restart never extends active weekly cooldown or resurrects expired cooldown")
 print("ALL VIDEO ROLLING COOLDOWN TESTS PASSED!")
