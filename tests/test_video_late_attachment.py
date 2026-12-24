@@ -159,8 +159,10 @@ def main():
         "正在生成，16:9 横屏、5 秒，橙色小猫在阳光明媚的草地上慢慢走动。生成好了我直接发给你。",
         "已按纯文本全新生成启动，完成后交付。",
         "I'm generating your video now.",
+        "已按分镜脚本拆分为两段（15s+15s）启动生成，完成后用 ffmpeg 拼接交付。",
+        "第 1 段已生成，正在继续生成第 2 段并用 ffmpeg 无缝拼接，完成后直接发给你。",
     ]
-    for notice, delay in zip(notices, [100, 450, 120, 80, 300]):
+    for notice, delay in zip(notices, [100, 450, 120, 80, 300, 240, 260]):
         v = scenario(source, notice, ready_at=delay, timeout=600, tail="上一轮：已达到上限")
         assert v["outcome"] == "video" and v["elapsed"] >= delay, v
     assert scenario(source, notices[0], ready_at=None)["outcome"] == "timeout"

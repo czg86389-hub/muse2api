@@ -1216,6 +1216,31 @@ def videos_first(refs: list[str], kinds: list[str]) -> tuple[list[str], list[str
     return [refs[i] for i in order], [kinds[i] for i in order]
 
 
+_CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+_ZH_META_STRIP_RE = re.compile(
+    r"【画面文字规则】[^\n]*|"
+    r"台词只用声音说出来|"
+    r"(?:全片)?(?:无|没有|零|禁止|不要|不出现|不含)[^，,。；;！？!?\n]{0,14}(?:台词|对白|旁白|画外音|口播|人声|说话)",
+    re.I,
+)
+_ZH_SPEECH_CUE_RE = re.compile(
+    r"\{[^}\n]{0,80}(?:说|喊|道|问|答|念|讲|唱|叹|画外音|旁白)[：:]?\s*[^}]*[\u4e00-\u9fff][^}]*\}|"
+    r"(?:说|喊|道|问|讲|念|画外音|旁白|口播|台词|对白|配音)[：:]?\s*[“\"「][^”\"」\n]*[\u4e00-\u9fff][^”\"」\n]*[”\"」]|"
+    r"(?:口播|旁白|画外音|配音|念白|解说)(?:[：:\s]|用中文|女声|男声|说|讲|念)|"
+    r"用中文[^。！？!?\n]{0,24}(?:说|讲|念|喊|口播)",
+    re.I,
+)
+
+
+def _needs_chinese_speech_segmentation(user_prompt: str, dur: int) -> bool:
+    """Muse Video 2.0 单次直出 >20s 时后半段中文语音易出现音素粘连/抢跑复读（Lavf62 单次扩散），
+    需引导 Muse 助手走沙盒内 10–15s 分段生成 + ffmpeg 无缝拼接管线（Lavf63）。"""
+    if dur <= 20 or not user_prompt or not _CJK_CHAR_RE.search(user_prompt):
+        return False
+    cleaned = _ZH_META_STRIP_RE.sub(" ", user_prompt)
+    return bool(_ZH_SPEECH_CUE_RE.search(cleaned))
+
+
 def build_video_prompt(r: VideoRequest, kinds: list[str] | None = None) -> str:
     user_prompt = r.prompt.strip()
     ar = (r.aspect_ratio or "").strip().lower()
@@ -1277,11 +1302,25 @@ def build_video_prompt(r: VideoRequest, kinds: list[str] | None = None) -> str:
 
     # 2026-12-13 起 muse 助手在会话没有 MuseGate 视频连接时会先问「要不要改用内置通道」，
     # 没人回答就一直不出片。这里直接给出授权，避免每次都卡在确认环节（引擎仍会自动点选项兜底）。
+    if _needs_chinese_speech_segmentation(user_prompt, dur):
+        s1 = dur // 2
+        s2 = dur - s1
+        parts.append(
+            f"长视频中文语音防乱码强制分段规范（重要）：本片总时长 {dur} 秒且含中文台词/画外音，"
+            f"底层视频模型单次直出超过 18–20 秒会导致 20 秒后中文发音粘连、跨镜抢念或尾音复读乱码！"
+            f"严禁单次调用 {dur} 秒一口气直出；你必须在沙盒内按分镜时间轴自然切点拆分为 2～3 段生成"
+            f"（每段严格控制在 10–15 秒以内，各段时长之和严格等于 {dur} 秒，例如 {s1}s+{s2}s 或 10s×3）："
+            f"每段只传入该时间段对应的分镜与台词（严禁把后段台词塞进前段提前抢念，无台词镜头保持纯配乐/环境音，"
+            f"若某段台词字数偏密请在不改核心卖点前提下适度精简词句留出自然呼吸气口，绝不吞字或重复念词），"
+            f"后一段提取前一段尾帧（结合本次上传的原参考素材）保持人物、商品、场景与声线一致；"
+            f"所有中间分段仅在沙盒本地暂存并用内置 ffmpeg 无缝拼接为统一分辨率与音轨的完整 {dur} 秒视频，"
+            f"严禁在对话中提前挂载单段半成品，最终只向对话挂载并交付拼接完成后的唯一一条 {dur} 秒成品视频文件"
+        )
     parts.append(
         "通道要求：请直接使用 Muse 内置通道按上述 brief 立即生成并交付成品视频文件，"
         "无需再向我确认通道或 MuseGate 连接，也不要只记待生成清单；"
         "直出执行铁律：严禁在生成前停下来核对台词字速、首帧冲突或向我反问定版，严禁只输出修正版选项等我回复确认——"
-        "若个别镜头台词略密或参考图在中后段镜头出场，请自行按分镜剧本顺畅微调语速与画面衔接，必须直接一次生成并交付视频"
+        "若个别镜头台词略密或参考图在中后段镜头出场，请自行按分镜剧本顺畅微调语速与画面衔接，必须直接生成并交付完整成品视频"
     )
     if r.resolution:
         parts.append(f"画质规格：{r.resolution}")

@@ -2196,12 +2196,23 @@ class MuseEngine:
         re.I,
     )
 
+    _MEDIA_SEGMENT_WORK_RE = re.compile(
+        r"(?:分段|分\s*[23两三]\s*段)[^。！？!?\n]{0,32}(?:生成|渲染|制作|拼接|合并|合成)|"
+        r"第\s*[1一2二3三]\s*段[^。！？!?\n]{0,28}(?:生成|渲染|已完成|已生成)[^。！？!?\n]{0,28}(?:正在|继续|接下来|第\s*[2二3三]\s*段|下一?段|拼接|合并)|"
+        r"(?:正在|继续|准备)[^。！？!?\n]{0,24}(?:用\s*ffmpeg\s*)?(?:无缝)?(?:拼接|合并|合成)(?:视频|分段|片段)",
+        re.I,
+    )
+
     @classmethod
     def _media_progress_pending(cls, text: str) -> bool:
         clean = cls._clean_model_text(text, limit=2000)
-        if not clean or cls._MEDIA_PROGRESS_BLOCK_RE.search(clean):
+        if not clean:
             return False
-        return bool(cls._MEDIA_PROGRESS_RE.search(clean))
+        # Allow "按分镜脚本分段生成..." without triggering bare "脚本/计划" prompt-only block
+        probe = re.sub(r"按(?:照)?(?:上述|你的|分镜|分段)?(?:脚本|计划)", "按要求", clean)
+        if cls._MEDIA_PROGRESS_BLOCK_RE.search(probe):
+            return False
+        return bool(cls._MEDIA_PROGRESS_RE.search(probe) or cls._MEDIA_SEGMENT_WORK_RE.search(probe))
 
     _COMPLETION_CLAIM_GRACE_SEC = 30.0
     _MEDIA_NEGATED_RE = re.compile(
@@ -2251,6 +2262,10 @@ class MuseEngine:
         if not text or cls._media_quota_exhausted(text) or cls._media_service_busy(text):
             return False
         if cls._MEDIA_NEGATED_RE.search(text):
+            return False
+        # Mid-pipeline multi-segment status ("第1段已生成，正在继续生成第2段并拼接") is NOT final completion
+        if cls._MEDIA_SEGMENT_WORK_RE.search(text) and re.search(
+                r"(?:正在|继续|接下来|准备|待|完成后|拼接后)", text):
             return False
         stripped = cls._MEDIA_FUTURE_TENSE_RE.sub("", text)
         return bool(cls._MEDIA_COMPLETION_CLAIM_RE.search(stripped))
