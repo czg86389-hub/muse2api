@@ -69,7 +69,7 @@ def _detect_chromium() -> str:
 @dataclass
 class Config:
     base_dir: str = field(default_factory=lambda: _env("MUSE2API_HOME", _DEFAULT_BASE_DIR))
-    host: str = field(default_factory=lambda: _env("MUSE2API_HOST", "0.0.0.0"))
+    host: str = field(default_factory=lambda: _env("MUSE2API_HOST", "127.0.0.1"))
     port: int = field(default_factory=lambda: int(_env("MUSE2API_PORT", "18610")))
 
     # 浏览器
@@ -92,6 +92,8 @@ class Config:
 
     # 鉴权
     api_key: str = field(default_factory=lambda: _env("MUSE2API_KEY", "").strip())
+    # 管理接口 (/admin/*) 专用密钥，与 API Key 分开；留空则启动时自动生成。
+    admin_key: str = field(default_factory=lambda: _env("MUSE2API_ADMIN_KEY", "").strip())
 
     # 对外地址（管理页面显示「接入地址」用；留空则页面用当前域名兜底）
     public_base: str = field(

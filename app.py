@@ -31,6 +31,7 @@ from contextlib import contextmanager
 import base64
 import collections
 import binascii
+import hmac
 import io
 import hashlib
 import json
@@ -429,15 +430,32 @@ def auth(authorization: str | None = Header(default=None),
          x_api_key: str | None = Header(default=None, alias="x-api-key")):
     if not CFG.api_key:
         return True
-    token = ""
-    if x_api_key and x_api_key.strip():
-        token = x_api_key.strip()
-    elif authorization and authorization.lower().startswith("bearer "):
-        parts = authorization.split(None, 1)
-        token = parts[1].strip() if len(parts) > 1 else ""
-    if not token or token != CFG.api_key:
+    token = _request_token(authorization, x_api_key)
+    # 管理密钥权限更高，也可调用 /v1 接口（管理页的调试台需要）。
+    if not (_same_key(token, CFG.api_key) or _same_key(token, CFG.admin_key)):
         raise HTTPException(401, "API key 无效或缺失 (需提供 x-api-key 或 Authorization: Bearer)")
     return True
+
+
+def admin_auth(authorization: str | None = Header(default=None),
+               x_api_key: str | None = Header(default=None, alias="x-api-key")):
+    """仅接受管理密钥；未配置时一律拒绝。"""
+    if not _same_key(_request_token(authorization, x_api_key), CFG.admin_key):
+        raise HTTPException(401, "管理密钥无效或缺失 (MUSE2API_ADMIN_KEY)")
+    return True
+
+
+def _request_token(authorization: str | None, x_api_key: str | None) -> str:
+    if x_api_key and x_api_key.strip():
+        return x_api_key.strip()
+    if authorization and authorization.lower().startswith("bearer "):
+        parts = authorization.split(None, 1)
+        return parts[1].strip() if len(parts) > 1 else ""
+    return ""
+
+
+def _same_key(token: str, expected: str) -> bool:
+    return bool(token and expected) and hmac.compare_digest(token.encode(), expected.encode())
 
 
 # ------------------------- 请求模型 -------------------------
@@ -2675,11 +2693,11 @@ def get_media(name: str):
 
 
 @app.get("/admin/generation-queue")
-def get_generation_queue(_=Depends(auth)):
+def get_generation_queue(_=Depends(admin_auth)):
     return QUEUE_POLICY.settings()
 
 @app.put("/admin/generation-queue")
-def save_generation_queue(req: QueueSettings, _=Depends(auth)):
+def save_generation_queue(req: QueueSettings, _=Depends(admin_auth)):
     QUEUE_POLICY.save(req)
     return QUEUE_POLICY.settings()
 
@@ -2706,7 +2724,7 @@ def _clear_media_thumbnail(name: str):
 
 # ------------------------- 管理：总览 -------------------------
 @app.get("/admin/status")
-def admin_status(_=Depends(auth)):
+def admin_status(_=Depends(admin_auth)):
     base = _public_base()
     return {
         "accounts": store.list_accounts(),
@@ -2728,12 +2746,12 @@ def admin_status(_=Depends(auth)):
 
 # ------------------------- 管理：账号池 -------------------------
 @app.get("/admin/accounts")
-def list_accounts(_=Depends(auth)):
+def list_accounts(_=Depends(admin_auth)):
     return {"accounts": store.list_accounts(), "stats": store.stats()}
 
 
 @app.post("/admin/accounts")
-def add_account(req: AccountRequest, _=Depends(auth)):
+def add_account(req: AccountRequest, _=Depends(admin_auth)):
     proxy = req.proxy.configuration() if req.proxy else None
     added: list[dict] = []
     seen: list[dict] = []          # 本次导入的所有 cookie，用来检查核心项是否齐全
@@ -2784,7 +2802,7 @@ def _proxy_test_identity(proxy: dict, cookies: dict | None) -> str:
 
 
 @app.patch("/admin/accounts/{aid}")
-def patch_account(aid: str, req: AccountPatch, _=Depends(auth)):
+def patch_account(aid: str, req: AccountPatch, _=Depends(admin_auth)):
     with ACCOUNT_POOL.cond:
         existing = store.get_account(aid)
         if not existing:
@@ -2813,7 +2831,7 @@ def patch_account(aid: str, req: AccountPatch, _=Depends(auth)):
 
 
 @app.post("/admin/accounts/{aid}/proxy/test")
-def test_account_proxy(aid: str, req: ProxyTestRequest | None = None, _=Depends(auth)):
+def test_account_proxy(aid: str, req: ProxyTestRequest | None = None, _=Depends(admin_auth)):
     import ipaddress
     import requests
     with _account_operation(aid) as acc:
@@ -2865,7 +2883,7 @@ def test_account_proxy(aid: str, req: ProxyTestRequest | None = None, _=Depends(
 
 
 @app.delete("/admin/accounts/{aid}")
-def del_account(aid: str, _=Depends(auth)):
+def del_account(aid: str, _=Depends(admin_auth)):
     ok = store.delete_account(aid)
     if not ok:
         raise HTTPException(404, "账号不存在")
@@ -2875,7 +2893,7 @@ def del_account(aid: str, _=Depends(auth)):
 
 
 @app.post("/admin/accounts/{aid}/test")
-async def test_account(aid: str, _=Depends(auth)):
+async def test_account(aid: str, _=Depends(admin_auth)):
     """真实打开 muse.ai 验证该账号 cookie 是否仍可登录。"""
     acc = store.get_account(aid)
     if not acc:
@@ -2920,12 +2938,12 @@ async def test_account(aid: str, _=Depends(auth)):
 
 
 @app.post("/admin/accounts/{aid}/relogin")
-async def relogin_account(aid: str, _=Depends(auth)):
+async def relogin_account(aid: str, _=Depends(admin_auth)):
     return await test_account(aid, _)
 
 
 @app.post("/admin/accounts/{aid}/cookies")
-def update_cookies(aid: str, payload: dict = Body(...), _=Depends(auth)):
+def update_cookies(aid: str, payload: dict = Body(...), _=Depends(admin_auth)):
     """更新某个账号的 cookie（用于会话过期后补新 cookie）。"""
     cookies = dict(payload.get("cookies") or {})
     if payload.get("cookie_header"):
@@ -2947,7 +2965,7 @@ def update_cookies(aid: str, payload: dict = Body(...), _=Depends(auth)):
 
 
 @app.post("/admin/relogin")
-def relogin(_=Depends(auth)):
+def relogin(_=Depends(admin_auth)):
     acc = store.pick_account(rotate=True)
     if not acc:
         raise HTTPException(400, "没有可用账号")
@@ -2964,7 +2982,7 @@ def relogin(_=Depends(auth)):
 
 # ------------------------- 管理：额度 -------------------------
 @app.post("/admin/accounts/{aid}/quota")
-async def query_quota(aid: str, _=Depends(auth)):
+async def query_quota(aid: str, _=Depends(admin_auth)):
     """打开 muse.ai 的 Settings 面板读该账号的额度（实时），并缓存到账号记录。
 
     返回例：{"plan":"Free plan","weekly_reset":"Sep 30",
@@ -3001,7 +3019,7 @@ async def query_quota(aid: str, _=Depends(auth)):
 
 
 @app.post("/admin/accounts/{aid}/clear-cooldown")
-async def clear_account_cooldown(aid: str, _=Depends(auth)):
+async def clear_account_cooldown(aid: str, _=Depends(admin_auth)):
     if not store.get_account(aid):
         raise HTTPException(404, "账号不存在")
     store.clear_video_cooldown(aid)
@@ -3009,7 +3027,7 @@ async def clear_account_cooldown(aid: str, _=Depends(auth)):
 
 
 @app.post("/admin/quota")
-async def query_any_quota(_=Depends(auth)):
+async def query_any_quota(_=Depends(admin_auth)):
     """用当前最久未用的可用账号查一次额度（同池账号共享同一 muse.ai 计划的
     通常只有一人使用时够用；多账号时建议按账号查）。"""
     acc = store.pick_account(rotate=True)
@@ -3024,7 +3042,7 @@ def _public_base() -> str:
 
 
 @app.get("/admin/apikey")
-def get_apikey(_=Depends(auth)):
+def get_apikey(_=Depends(admin_auth)):
     base = _public_base()
     base_url = f"{base}/v1" if base else ""
     return {"api_key": CFG.api_key, "base_url": base_url,
@@ -3085,8 +3103,27 @@ def _init_api_key():
         log.info("API Key 已保存至 %s，请在服务器本地查看", path or os.path.join(CFG.base_dir, ".env"))
 
 
+def _init_admin_key():
+    """读取或生成管理密钥。文件仅保存在本机数据目录。"""
+    if not CFG.admin_key:
+        path = os.path.join(CFG.data_dir, "admin.key")
+        try:
+            with open(path, encoding="utf-8") as f:
+                CFG.admin_key = f.read().strip()
+        except FileNotFoundError:
+            key = "m2a_admin_" + secrets.token_hex(24)
+            os.makedirs(CFG.data_dir, exist_ok=True)
+            _atomic_secret(path, key + "\n")
+            CFG.admin_key = key
+        if not CFG.admin_key:
+            raise RuntimeError(f"管理密钥文件为空，请删除后重启: {path}")
+        log.info("管理密钥保存在 %s，请在服务器本地查看", path)
+    if _same_key(CFG.admin_key, CFG.api_key):
+        raise RuntimeError("MUSE2API_ADMIN_KEY 不能与 MUSE2API_KEY 相同")
+
+
 @app.post("/admin/apikey/rotate")
-def rotate_apikey(_=Depends(auth)):
+def rotate_apikey(_=Depends(admin_auth)):
     """Publish the new key only after its durable write succeeds."""
     if API_KEY_FROM_ENV and _data_key_file():
         raise HTTPException(409, "密钥由部署环境指定，请修改 MUSE2API_KEY 后重建容器或重启服务")
@@ -3173,24 +3210,24 @@ def extension_files():
 
 # ------------------------- 管理：任务 / 媒体 -------------------------
 @app.get("/admin/tasks")
-def admin_tasks(limit: int = 50, _=Depends(auth)):
+def admin_tasks(limit: int = 50, _=Depends(admin_auth)):
     return {"tasks": store.list_tasks(limit)}
 
 
 @app.delete("/admin/tasks/{tid}")
-def del_task(tid: str, _=Depends(auth)):
+def del_task(tid: str, _=Depends(admin_auth)):
     if not store.delete_task(tid):
         raise HTTPException(404, "任务不存在")
     return {"deleted": True}
 
 
 @app.post("/admin/tasks/clear")
-def clear_tasks(payload: dict = Body(default={}), _=Depends(auth)):
+def clear_tasks(payload: dict = Body(default={}), _=Depends(admin_auth)):
     return {"removed": store.clear_tasks(int(payload.get("keep") or 0))}
 
 
 @app.get("/admin/media")
-def admin_media(_=Depends(auth)):
+def admin_media(_=Depends(admin_auth)):
     d = CFG.media_dir
     items = []
     if os.path.isdir(d):
@@ -3212,7 +3249,7 @@ def admin_media(_=Depends(auth)):
 
 
 @app.post("/admin/media/delete")
-def delete_media(payload: dict = Body(default={}), _=Depends(auth)):
+def delete_media(payload: dict = Body(default={}), _=Depends(admin_auth)):
     names = payload.get("names", [])
     if isinstance(names, str):
         names = [names]
@@ -3237,7 +3274,7 @@ def delete_media(payload: dict = Body(default={}), _=Depends(auth)):
 
 
 @app.delete("/admin/media/{name}")
-def delete_single_media(name: str, _=Depends(auth)):
+def delete_single_media(name: str, _=Depends(admin_auth)):
     if "/" in name or "\\" in name or ".." in name:
         raise HTTPException(400, "非法文件名")
     p = os.path.join(CFG.media_dir, name)
@@ -3494,7 +3531,7 @@ async def _keepalive_loop():
 
 
 @app.post("/admin/accounts/keepalive")
-async def trigger_keepalive_all(force: bool = True, _=Depends(auth)):
+async def trigger_keepalive_all(force: bool = True, _=Depends(admin_auth)):
     """管理员手动触发一次全账号保活续期。"""
     if KEEPALIVE_STATE["running"]:
         return {"status": "busy", "message": "保活任务正在执行中，请稍候"}
@@ -3502,13 +3539,13 @@ async def trigger_keepalive_all(force: bool = True, _=Depends(auth)):
 
 
 @app.post("/admin/accounts/{aid}/keepalive")
-async def trigger_keepalive_single(aid: str, _=Depends(auth)):
+async def trigger_keepalive_single(aid: str, _=Depends(admin_auth)):
     """手动针对单个账号执行保活续期。"""
     return await asyncio.to_thread(_probe_account_sync, aid, False)
 
 
 @app.get("/admin/keepalive/status")
-def get_keepalive_status(_=Depends(auth)):
+def get_keepalive_status(_=Depends(admin_auth)):
     """获取保活守护协程状态。"""
     return KEEPALIVE_STATE
 
@@ -3792,15 +3829,17 @@ def _upgrade_from_github_sync() -> dict:
 
 @app.get("/admin/update/check")
 @app.get("/admin/repo/status")
-async def admin_check_update(force: bool = False):
+async def admin_check_update(force: bool = False, _=Depends(admin_auth)):
     """供所有已部署节点实时检测 GitHub 官方仓库是否有新版本更新。"""
     return await asyncio.to_thread(_check_update_sync, force)
 
 
 @app.post("/admin/update/upgrade")
 @app.post("/admin/repo/pull")
-async def admin_upgrade_now(payload: dict = Body(default={}), _=Depends(auth)):
-    """一键从 GitHub 官方仓库拉取最新更新并自动平滑重启服务。"""
+async def admin_upgrade_now(payload: dict = Body(default={}), _=Depends(admin_auth)):
+    """一键从 GitHub 官方仓库拉取最新更新并自动平滑重启服务。默认关闭。"""
+    if os.environ.get("MUSE2API_ALLOW_SELF_UPDATE", "0").strip() != "1":
+        raise HTTPException(403, "在线更新已关闭；请审查代码后手动更新")
     res = await asyncio.to_thread(_upgrade_from_github_sync)
     restart = payload.get("restart", True) if isinstance(payload, dict) else True
     if restart:
@@ -3815,46 +3854,6 @@ async def admin_upgrade_now(payload: dict = Body(default={}), _=Depends(auth)):
     return res
 
 
-@app.post("/admin/repo/push")
-async def admin_repo_push(payload: dict = Body(default={}), _=Depends(auth)):
-    """维护者专用：将当前节点核心代码推送到 GitHub 仓库（自动过滤 .env 与 data 目录）。"""
-    msg = (payload.get("message") or "").strip() or f"chore: sync update ({time.strftime('%Y-%m-%d %H:%M:%S')})"
-    new_token = (payload.get("github_token") or "").strip()
-    if new_token:
-        _persist_env("GITHUB_TOKEN", new_token)
-        os.environ["GITHUB_TOKEN"] = new_token
-    token = new_token or _read_env_key("GITHUB_TOKEN")
-
-    def _do_push():
-        _ensure_git_repo(token)
-        existing_paths = [p for p in TRACKED_REPO_PATHS if os.path.exists(os.path.join(BASE_DIR, p))]
-        _git(["add", "--", *existing_paths])
-        st = _git(["status", "--porcelain", "--", *existing_paths])
-        committed = False
-        if st.stdout.strip():
-            c_res = _git(["commit", "-m", msg])
-            if c_res.returncode != 0:
-                err_c = re.sub(r"x-access-token:[^@\s]+@", "x-access-token:***@",
-                               (c_res.stderr or c_res.stdout or "").strip())
-                raise HTTPException(500, f"Git commit 失败: {err_c[:300]}")
-            committed = True
-        p_res = _git(["push", "origin", "HEAD:main"], timeout=60)
-        if p_res.returncode != 0:
-            err = re.sub(r"x-access-token:[^@\s]+@", "x-access-token:***@",
-                         (p_res.stderr or p_res.stdout or "").strip())
-            raise HTTPException(500, f"Git push 失败: {err[:300]}")
-        _UPDATE_CACHE["ts"] = 0.0
-        status = _check_update_sync(force=True)
-        return {
-            "ok": True,
-            "committed": committed,
-            "message": "已成功提交并推送到 GitHub 仓库",
-            "status": status,
-        }
-
-    return await asyncio.to_thread(_do_push)
-
-
 @app.on_event("startup")
 async def _startup():
     for task in list(store.tasks.values()):
@@ -3863,6 +3862,7 @@ async def _startup():
     if _seed_overload_from_tasks(store.list_tasks(200)):
         log.warning("【并行生成】最近的任务遇到过 muse.ai 过载，视频将先按并行模式生成")
     _init_api_key()
+    _init_admin_key()
     asyncio.create_task(_keepalive_loop())
 
 

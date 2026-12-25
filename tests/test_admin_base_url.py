@@ -71,6 +71,7 @@ async def check(source, home, public_base):
     sys.path.insert(0, str(source.parent))
     for name in ("config", "store", "engine", "cdp"):
         sys.modules.pop(name, None)          # config reads MUSE2API_* at import
+    os.environ["MUSE2API_ADMIN_KEY"] = "admin-fixture"
     spec = importlib.util.spec_from_file_location("admin_base_url_test_target", source)
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
@@ -82,7 +83,7 @@ async def check(source, home, public_base):
         checks += 1
         assert condition, message
 
-    async with Client(module.app, {"Authorization": "Bearer test-only"}) as client:
+    async with Client(module.app, {"Authorization": "Bearer admin-fixture"}) as client:
         status = await client.get("/admin/status")
         expect(status.status_code == 200, "GET /admin/status failed")
         served = status.json()

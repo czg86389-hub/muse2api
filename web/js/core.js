@@ -218,7 +218,7 @@ function toggleKey(){ keyShown = !keyShown; renderKey(); }
 
 function buildCmd(baseUrl){
   const root = (baseUrl || location.origin).replace(/\/v1\/?$/, '').replace(/\/+$/, '');
-  return `python get_muse_cookie.py --base ${root} --key ${realKey || '你的API_KEY'} --label muse-01`;
+  return `python get_muse_cookie.py --base ${root} --key ${KEY || '你的ADMIN_KEY'} --label muse-01`;
 }
 
 async function copyText(v){
@@ -245,7 +245,7 @@ function fillExtFields(baseUrl){
   const root = (baseUrl || location.origin)
     .replace(/\/v1\/?$/i, '').replace(/\/+$/, '');
   if ($('exBase')) $('exBase').value = root;
-  if ($('exKey')) $('exKey').value = realKey || '';
+  if ($('exKey')) $('exKey').value = KEY || '';
 }
 async function loadExtFiles(){
   const el = $('extFiles');
@@ -267,10 +267,6 @@ async function rotateKey(){
   try{
     const d = await api('/admin/apikey/rotate', {method:'POST'});
     realKey = d.api_key;
-    ++keyAttempt;
-    KEY = d.api_key;
-    localStorage.setItem(KEY_STORE, KEY);
-    $('key').value = KEY;
     keyShown = true; renderKey();
     $('cmdText').textContent = buildCmd($('inBase').value);
     toast('已生成新 Key 并立即生效，本页已自动更新', 'ok');

@@ -8,10 +8,11 @@ services:
     init: true
     restart: always
     ports:
-      - "18610:18610"
+      - "127.0.0.1:18610:18610"
     environment:
       # 管理与 API 鉴权 Key（从 .env 或宿主环境读取，留空则自动生成）
       - MUSE2API_KEY=${MUSE2API_KEY:-}
+      - MUSE2API_ADMIN_KEY=${MUSE2API_ADMIN_KEY:-}
       # 服务对外基准 URL，如 https://your-domain.com（留空则管理前端自动检测当前域名）
       - MUSE2API_PUBLIC_BASE=
       # 超时配置（秒）

@@ -478,7 +478,7 @@ class MuseEngine:
             env["PATH"] = (self.cfg.extra_path + os.pathsep + env.get("PATH", "")) if self.cfg.extra_path else env.get("PATH", "")
             args = [
                 self.cfg.chromium,
-                "--headless=new", "--no-sandbox", "--disable-gpu",
+                "--headless=new", "--disable-gpu",
                 "--disable-dev-shm-usage", "--disable-background-networking",
                 "--no-first-run", "--no-default-browser-check",
                 "--autoplay-policy=no-user-gesture-required",
@@ -488,6 +488,9 @@ class MuseEngine:
                 f"--user-data-dir={self.cfg.profile_dir}",
                 "about:blank",
             ]
+            # 仅在 root 或显式要求时关闭沙箱（Chromium 以 root 运行时无法启用沙箱）。
+            if (hasattr(os, "geteuid") and os.geteuid() == 0) or env.get("MUSE2API_CHROMIUM_NO_SANDBOX") == "1":
+                args.insert(1, "--no-sandbox")
             # 尝试复用已有健康 CDP
             if not self.proc:
                 try:

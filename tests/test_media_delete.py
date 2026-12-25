@@ -77,6 +77,7 @@ async def main():
         media_dir = os.path.join(tmp, "data", "media")
         os.makedirs(media_dir, exist_ok=True)
 
+        os.environ["MUSE2API_ADMIN_KEY"] = "admin-fixture"
         spec = importlib.util.spec_from_file_location("app_candidate", SOURCE)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
@@ -89,7 +90,7 @@ async def main():
         with open(f2, "w") as f:
             f.write("content2")
 
-        async with Client(module.app, {"Authorization": "Bearer test-secret"}) as client:
+        async with Client(module.app, {"Authorization": "Bearer admin-fixture"}) as client:
             # 1. List media
             res = await client.get("/admin/media")
             assert res.status_code == 200, f"GET /admin/media failed: {res.status_code}"

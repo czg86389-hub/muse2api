@@ -25,6 +25,7 @@ sys.path.insert(0, str(ROOT))
 HOME = tempfile.TemporaryDirectory(prefix="muse-proxy-test-")
 os.environ.update(MUSE2API_HOME=HOME.name, MUSE2API_PROFILE_ROOT=HOME.name,
                   MUSE2API_KEY="test-only")
+os.environ["MUSE2API_ADMIN_KEY"] = "admin-fixture"
 import app
 from config import Config
 from engine import MuseEngine, MuseGenerationError
@@ -38,7 +39,7 @@ async def request(method, path, body=None):
     scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
              "method": method, "scheme": "http", "path": path, "raw_path": path.encode(),
              "query_string": b"", "root_path": "", "server": ("test", 80), "client": ("test", 1),
-             "headers": [(b"authorization", b"Bearer test-only"),
+             "headers": [(b"authorization", b"Bearer admin-fixture"),
                          (b"content-type", b"application/json"),
                          (b"content-length", str(len(payload)).encode())]}
 

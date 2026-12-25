@@ -19,6 +19,7 @@ async def main():
     with tempfile.TemporaryDirectory(prefix="muse-thumbnails-") as tmp:
         os.environ["MUSE2API_HOME"] = tmp
         os.environ["MUSE2API_KEY"] = "fixture-only"
+        os.environ["MUSE2API_ADMIN_KEY"] = "admin-fixture"
         module = importlib.import_module("app")
         import thumbnails
         media = Path(module.CFG.media_dir)
@@ -32,7 +33,7 @@ async def main():
         ], check=True)
         original = source.read_bytes()
         path = f"/v1/media/{name}/thumbnail"
-        async with Client(module.app, {"Authorization": "Bearer fixture-only"}) as client:
+        async with Client(module.app, {"Authorization": "Bearer admin-fixture"}) as client:
             # Listing only stats files, and never starts a decoder.
             with patch.object(thumbnails.subprocess, "run", side_effect=AssertionError("eager decode")):
                 listed = (await client.get("/admin/media")).json()

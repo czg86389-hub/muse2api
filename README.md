@@ -1,3 +1,9 @@
+> **安全变更 / Thay đổi bảo mật**
+> - Đăng nhập `/admin`, extension và script nhập cookie dùng **khóa quản trị** (`MUSE2API_ADMIN_KEY` hoặc `data/admin.key`), không dùng API key.
+> - Mặc định chỉ nghe `127.0.0.1`.
+> - Cập nhật trực tuyến đã tắt (bật lại: `MUSE2API_ALLOW_SELF_UPDATE=1`); chức năng đẩy mã đã bị xóa.
+> - Sandbox Chromium được bật khi không chạy bằng root (tắt: `MUSE2API_CHROMIUM_NO_SANDBOX=1`).
+
 # MUSE2API
 
 <p align="center">

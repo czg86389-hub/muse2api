@@ -7,6 +7,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 with tempfile.TemporaryDirectory() as home:
  os.environ.update(MUSE2API_HOME=home,MUSE2API_PROFILE_ROOT=home,MUSE2API_KEY='fixture-only')
+ os.environ["MUSE2API_ADMIN_KEY"] = "admin-fixture"
  import app
  from test_async_images import Client
  examples=[
@@ -35,7 +36,7 @@ with tempfile.TemporaryDirectory() as home:
  fake_session=Mock();fake_session.__enter__=Mock(return_value=fake_session);fake_session.__exit__=Mock(return_value=False)
  fake_session.get.return_value=fake_response
  async def api_checks():
-  async with Client(app.app,{'Authorization':'Bearer fixture-only'}) as client:
+  async with Client(app.app,{'Authorization':'Bearer admin-fixture'}) as client:
    payload={'proxy':{'server':'socks5://draft:draft-secret@127.0.0.1:1081'}}
    with patch.object(app,'request_proxy_context',fake_proxy),patch('requests.Session',return_value=fake_session),patch.object(app.engine,'renew_session_http',return_value={'status':'assigned'}) as session:
     reply=await client.post('/admin/accounts/'+a['id']+'/proxy/test',json=payload)
