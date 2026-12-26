@@ -1706,6 +1706,7 @@ class MuseEngine:
         progress_sent = 0
         resent = False
         viewer_retry_at = 0.0
+        viewer_fail_src, viewer_fails = "", 0
         option_clicks = 0
         option_txt, option_stable = "", 0
         option_retry_at = 0.0
@@ -1794,6 +1795,16 @@ class MuseEngine:
                         found.update({"vSrc": resolved["src"], "w": resolved["w"],
                                       "h": resolved["h"], "viewer": True})
                         return found
+                    if src == viewer_fail_src:
+                        viewer_fails += 1
+                    else:
+                        viewer_fail_src, viewer_fails = src, 1
+                    if viewer_fails >= self._MEDIA_VIEWER_MAX_FAILURES:
+                        if hasattr(self, "_debug_dump"):
+                            self._debug_dump("viewer-fail")
+                        raise MuseGenerationError(
+                            f"视频封面卡片已出现，但查看器连续 {viewer_fails} 次未能加载可播放视频，终止等待并重试"
+                        )
             elapsed = time.time() - t_start
             cur_cnt = base_agent_cnt
             cur_txt = ""
@@ -1991,7 +2002,8 @@ class MuseEngine:
     _VIEWER_VIDEO_JS = r"""(function(stale){
       var best=null;
       document.querySelectorAll('video').forEach(function(v){
-        var s=v.currentSrc||v.src||'';
+        var srcEl=v.querySelector('source');
+        var s=v.currentSrc||v.src||(srcEl&&(srcEl.src||srcEl.getAttribute('src')))||'';
         if(!s||stale.indexOf(s)!==-1) return;
         // 只认查看器对话框里的视频：聊天缩略图和侧栏历史预览里的 <video> 都不算
         if(!v.closest('[role=dialog],[aria-modal=true]')) return;
@@ -2002,14 +2014,25 @@ class MuseEngine:
       });
       return JSON.stringify(best);
     })(%s)"""
+    _VIEWER_VIDEO_FALLBACK_JS = r"""(function(stale, poster){
+      var found=null;
+      document.querySelectorAll('[role=dialog] video,[aria-modal=true] video').forEach(function(v){
+        var srcEl=v.querySelector('source');
+        var s=v.currentSrc||v.src||(srcEl&&(srcEl.src||srcEl.getAttribute('src')))||'';
+        if(!s||s===poster||stale.indexOf(s)!==-1) return;
+        if(!found) found={src:s,w:v.videoWidth||0,h:v.videoHeight||0};
+      });
+      return JSON.stringify(found);
+    })(%s, %s)"""
     _DIALOG_VIDEO_SRCS_JS = (
         "JSON.stringify([].slice.call(document.querySelectorAll("
         "'[role=dialog] video,[aria-modal=true] video')).map(function(v){"
-        "return v.currentSrc||v.src||'';}))"
+        "var srcEl=v.querySelector('source');"
+        "return v.currentSrc||v.src||(srcEl&&(srcEl.src||srcEl.getAttribute('src')))||'';}))"
     )
 
     def _open_video_viewer(self, poster_src: str, timeout: float = 25.0) -> dict | None:
-        """点开视频封面，在查看器里等真正可播放的 <video>；取不到就关掉查看器返回 None。"""
+        """点开视频封面，在查看器里等真正可播放的 <video>；超时若已有非旧视频源则回退直取，否则关掉查看器返回 None。"""
         if not self.page:
             return None
         # 上一个任务若残留了查看器，它里面的旧视频不算本次结果
@@ -2043,6 +2066,17 @@ class MuseEngine:
             if stable >= 2:     # 同一个视频源稳定出现约 1 秒：已可取回
                 break
         if not best:
+            fallback = None
+            try:
+                fb_raw = self.page.js(self._VIEWER_VIDEO_FALLBACK_JS % (json.dumps(stale), json.dumps(poster_src)))
+                fallback = json.loads(fb_raw) if fb_raw else None
+            except Exception:  # noqa: BLE001
+                fallback = None
+            if fallback and fallback.get("src"):
+                log.warning("查看器里的 <video> 尚未就绪宽高/时长，回退直接提取视频源: %s",
+                            str(fallback["src"])[:80])
+                return {"src": fallback["src"], "w": int(fallback.get("w") or 0),
+                        "h": int(fallback.get("h") or 0)}
             self._close_viewer()
             log.warning("查看器里没有出现可播放的视频，继续等待")
             return None
@@ -2215,6 +2249,7 @@ class MuseEngine:
         return bool(cls._MEDIA_PROGRESS_RE.search(probe) or cls._MEDIA_SEGMENT_WORK_RE.search(probe))
 
     _COMPLETION_CLAIM_GRACE_SEC = 30.0
+    _MEDIA_VIEWER_MAX_FAILURES = 4
     _MEDIA_NEGATED_RE = re.compile(
         r"[?？]\s*$|(?:生成|撰写|制作)(?:了)?(?:视频|图片|图像)?(?:提示词|文案|脚本|清单|计划|标题)|"
         r"\b(?:generating|creating)\s+(?:(?:a|the|your|video|image)\s+){0,3}(?:prompt|script|plan|outline)\b|"
