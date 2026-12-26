@@ -1,0 +1,12 @@
+# 本地构建覆盖层：把默认的「拉取上游预构建镜像」换成「本地构建」。
+# 用法：
+#   docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+# 可选：BUILD_SHA=$(git rev-parse HEAD) 一起传入，镜像内会记录该提交哈希。
+
+services:
+  muse2api:
+    image: muse2api:local
+    build:
+      context: .
+      args:
+        BUILD_SHA: ${BUILD_SHA:-}
