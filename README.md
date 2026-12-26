@@ -139,6 +139,18 @@ Extension 1.0.3 requires a manual reload in every browser profile. Update checks
 
 ### 方式一：Docker Compose（推荐，一行命令开箱即用）
 
+默认直接拉取**上游原作者的 GHCR 预构建镜像**（Alpine 最小化，由 GitHub Actions 自动构建并推送），无需在本地编译：
+
+| 来源 | 镜像地址 | 说明 |
+| --- | --- | --- |
+| GHCR（默认） | `ghcr.io/czg86389-hub/muse2api:latest` | 上游原作者发布，`docker-compose.yml` 默认使用 |
+| Docker Hub | `<DOCKERHUB_USERNAME>/muse2api:latest` | 同一份镜像的 Docker Hub 副本；地址由仓库 Secrets 里的 `DOCKERHUB_USERNAME` 决定，上游未配置 Docker Hub 凭据时不存在 |
+| 自建 / fork | `MUSE2API_IMAGE=<镜像地址>` | 在 `.env` 里覆盖，例如 `ghcr.io/<你的用户名>/muse2api:latest` |
+
+标签：`latest`（main 最新）、`main`、`X.Y.Z`（`version.json` 的版本号，随 main 更新）、`vX.Y.Z` 与 `X.Y`（版本标签）、`sha-<40 位提交哈希>`（可复现）；均为 `linux/amd64` + `linux/arm64` 多架构镜像。
+
+> 上游合并本仓库的构建工作流并完成首次发布后，默认镜像才能直接拉取。在此之前请用 `MUSE2API_IMAGE` 指向自己的镜像（例如 fork 的 GHCR），或用下文的本地构建覆盖层。
+
 1. **克隆代码并进入目录**：
    ```bash
    git clone https://github.com/czg86389-hub/muse2api.git
@@ -153,13 +165,29 @@ Extension 1.0.3 requires a manual reload in every browser profile. Update checks
 
    Docker Compose 优先采用宿主环境或 `.env` 明确指定的 `MUSE2API_KEY`，请在同一处修改后重建容器。留空则在数据卷 `/app/data/muse2api.key` 自动生成并保存（默认对应宿主机 `./data/muse2api.key`，仅文件所有者可读写），在服务器本地查看。轮换自动密钥后旧密钥立即失效；请保留数据卷，不要把数据目录公开。
 
-3. **启动容器**：
+3. **拉取镜像并启动容器**：
    ```bash
+   docker compose pull
    docker compose up -d
+   ```
+   升级到新版本同样是 `docker compose pull && docker compose up -d`（数据卷 `./data` 不受影响）。
+
+   需要从本地源码构建镜像（改过源码，或想固定依赖）时，叠加构建覆盖层：
+   ```bash
+   docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
    ```
 
 4. **访问管理面板**：
    通过受信任的 HTTPS 地址或本机隧道打开 `/admin`，在面板粘贴密钥并保存。不要将密钥写入 URL。
+
+#### 镜像自动构建（GitHub Actions）
+
+`.github/workflows/docker-publish.yml` 负责构建与发布：
+
+- 触发：`main` 分支推送、`v*.*.*` 标签推送、面向 `main` 的 PR（只构建 + 冒烟测试，不推送）、手动触发（`workflow_dispatch`，可选择是否推送）。
+- 产物：`linux/amd64` + `linux/arm64` 的 Alpine 镜像，同时推送 GHCR（`ghcr.io/<仓库所有者>/muse2api`）与 Docker Hub（`<DOCKERHUB_USERNAME>/muse2api`）。
+- 凭据：GHCR 用工作流自带的 `GITHUB_TOKEN`（已声明 `packages: write`）；Docker Hub 需在仓库 Secrets 配置 `DOCKERHUB_USERNAME` 与 `DOCKERHUB_TOKEN`，未配置时只推 GHCR。
+- 自检：PR 与发布前都在容器内跑冒烟测试（`tini` / `chromium` / `ffmpeg` / 中文字体 / Python 依赖 / `import app`），发布后回拉镜像再测一次。
 
 ---
 
@@ -742,7 +770,7 @@ python tests/test_vm_wait.py engine.py --assert
 
 更新到 v1.5.3 并重启服务后，点击账号“测试”重新确认。旧版已写入的异常不会被无条件洗成正常。鼠标悬停备注可查看完整错误；反馈请提供 HTTP 状态、版本与部署环境，**不要公开 Cookie、API Key 或带 key 的管理页链接**。
 
-裸机 Git 部署：`git pull --ff-only` 后重启对应服务；Docker Compose：`git pull --ff-only && docker compose up -d --build`。请先保存本地自定义修改，保留 `.env` 与 `data/`。
+裸机 Git 部署：`git pull --ff-only` 后重启对应服务；Docker Compose（预构建镜像）：`docker compose pull && docker compose up -d`；Docker Compose（本地构建）：`git pull --ff-only && docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build`。请先保存本地自定义修改，保留 `.env` 与 `data/`。
 
 不使用真实账号、不消耗生成额度的回归测试：
 

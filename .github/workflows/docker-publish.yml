@@ -1,0 +1,226 @@
+name: Build & publish Docker image
+
+# 镜像由 GitHub Actions 自动构建：Alpine 最小化镜像，同时推送 GHCR 与 Docker Hub。
+# PR 只做构建 + 冒烟测试（不推送）；main 分支与 v*.*.* 标签推送才会发布镜像。
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*.*.*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      platforms:
+        description: '构建平台（逗号分隔）'
+        required: false
+        default: 'linux/amd64,linux/arm64'
+      push:
+        description: '构建后推送到镜像仓库（不勾选则只构建并冒烟测试）'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: docker-image-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # ---------- PR / 手动试构建：单架构 + 容器内冒烟测试，不推送 ----------
+  validate:
+    name: Build (no push) + smoke test
+    if: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && !inputs.push) }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build image (linux/amd64)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: muse2api:ci
+          build-args: |
+            BUILD_SHA=${{ github.sha }}
+          cache-from: type=gha,scope=validate
+          # 缓存导出失败（只读缓存权限等）不影响构建与测试结果
+          cache-to: type=gha,mode=max,scope=validate,ignore-error=true
+
+      - name: Smoke test inside the image
+        run: |
+          set -euxo pipefail
+          # 脚本经 stdin 喂给容器内的 sh，避免多层引号转义
+          docker run --rm -i --entrypoint sh muse2api:ci -s <<'EOS'
+          set -eu
+          test -x /usr/bin/tini
+          command -v chromium
+          command -v ffmpeg
+          command -v git
+          command -v curl
+          command -v fc-list
+          python -c 'import fastapi, uvicorn, pydantic, requests, websocket, multipart; import app; print("app import ok, port =", app.CFG.port)'
+          fc-list | grep -qi wqy || { echo 'CJK font font-wqy-zenhei missing'; exit 1; }
+          echo 'image smoke test passed'
+          EOS
+
+      - name: Smoke test HTTP service
+        run: |
+          set -euxo pipefail
+          docker rm -f muse2api-smoke >/dev/null 2>&1 || true
+          docker run -d --name muse2api-smoke -p 18610:18610 muse2api:ci
+          ok=0
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:18610/healthz | grep -q '"status":"ok"'; then ok=1; break; fi
+            sleep 1
+          done
+          docker logs muse2api-smoke || true
+          docker rm -f muse2api-smoke >/dev/null 2>&1 || true
+          test "$ok" = 1
+
+  # ---------- main / 标签 / 手动发布：多架构构建并推送 GHCR + Docker Hub ----------
+  publish:
+    name: Build & push (GHCR + Docker Hub)
+    if: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.push) }}
+    runs-on: ubuntu-latest
+    env:
+      # Docker Hub 为可选项：未配置 DOCKERHUB_USERNAME / DOCKERHUB_TOKEN 时只推送 GHCR。
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Read version from version.json
+        id: ver
+        run: |
+          set -euo pipefail
+          echo "version=$(jq -r '.version // empty' version.json)" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve image names
+        id: img
+        run: |
+          set -euo pipefail
+          repo="${GITHUB_REPOSITORY#*/}"
+          ghcr="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/${repo}"
+          hub=""
+          hub_enabled=false
+          if [ -n "${DOCKERHUB_USERNAME:-}" ] && [ -n "${DOCKERHUB_TOKEN:-}" ]; then
+            hub="${DOCKERHUB_USERNAME,,}/${repo}"
+            hub_enabled=true
+          else
+            echo "::notice::未配置 DOCKERHUB_USERNAME / DOCKERHUB_TOKEN，本次只推送 GHCR"
+          fi
+          {
+            echo "ghcr=${ghcr}"
+            echo "hub=${hub}"
+            echo "hub_enabled=${hub_enabled}"
+            echo "images<<EOF"
+            echo "${ghcr}"
+            if [ "${hub_enabled}" = true ]; then echo "${hub}"; fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to Docker Hub
+        if: ${{ steps.img.outputs.hub_enabled == 'true' }}
+        uses: docker/login-action@v4
+        with:
+          username: ${{ env.DOCKERHUB_USERNAME }}
+          password: ${{ env.DOCKERHUB_TOKEN }}
+
+      - name: Docker metadata
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ steps.img.outputs.images }}
+          flavor: |
+            latest=${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || startsWith(github.ref, 'refs/tags/v') }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=tag
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,format=long
+            type=raw,value=${{ steps.ver.outputs.version }},enable=${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+          labels: |
+            org.opencontainers.image.version=${{ steps.ver.outputs.version }}
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: ${{ inputs.platforms || 'linux/amd64,linux/arm64' }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            BUILD_SHA=${{ github.sha }}
+          cache-from: type=gha,scope=publish
+          cache-to: type=gha,mode=max,scope=publish
+          provenance: true
+          sbom: true
+
+      - name: Smoke test published image
+        run: |
+          set -euxo pipefail
+          ref="${{ steps.img.outputs.ghcr }}@${{ steps.build.outputs.digest }}"
+          docker pull "$ref"
+          docker run --rm -i --entrypoint sh "$ref" -s <<'EOS'
+          set -eu
+          test -x /usr/bin/tini
+          command -v chromium
+          command -v ffmpeg
+          command -v git
+          python -c 'import fastapi, uvicorn, pydantic, requests, websocket, multipart; import app; print("app import ok, port =", app.CFG.port)'
+          fc-list | grep -qi wqy || { echo 'CJK font font-wqy-zenhei missing'; exit 1; }
+          echo 'published image smoke test passed'
+          EOS
+
+      - name: Job summary
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### 镜像已发布"
+            echo
+            echo "- GHCR：\`${{ steps.img.outputs.ghcr }}\`"
+            if [ "${{ steps.img.outputs.hub_enabled }}" = true ]; then
+              echo "- Docker Hub：\`${{ steps.img.outputs.hub }}\`"
+            fi
+            echo "- 平台：\`${{ inputs.platforms || 'linux/amd64,linux/arm64' }}\`"
+            echo "- 提交：\`${{ github.sha }}\`"
+            echo
+            echo '```'
+            if printf '%s' "$TAGS" | jq -e 'type == "array"' >/dev/null 2>&1; then
+              printf '%s' "$TAGS" | jq -r '.[]'
+            else
+              printf '%s\n' "$TAGS"
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

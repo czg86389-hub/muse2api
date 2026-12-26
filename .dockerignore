@@ -1,0 +1,31 @@
+# 构建上下文瘦身 + 密钥隔离。
+# Dockerfile 只 COPY 明确列出的文件，这里忽略的内容不会改变镜像内容，
+# 只是不再上传到构建器（CI 上传上下文更快，也避免把本地 .env / data 传给构建器）。
+
+# Git 元数据与 CI 配置
+.git/
+.gitignore
+.github/
+
+# 本地密钥与运行数据（绝不能进构建上下文）
+.env
+.env.*
+data/
+chrome-profile/
+muse2api-profiles/
+.muse2api-key-*
+
+# 与镜像运行无关的源码（admin.html 是 web/ 的构建产物）
+tests/
+web/
+
+# 杂项
+__pycache__/
+*.py[cod]
+*.log
+*.zip
+*.tar.gz
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

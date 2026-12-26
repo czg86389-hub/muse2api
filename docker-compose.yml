@@ -2,8 +2,12 @@ version: '3.8'
 
 services:
   muse2api:
-    build: .
-    image: muse2api:latest
+    # 默认直接使用上游原作者的 GHCR 预构建镜像（Alpine 最小化，GitHub Actions 自动构建）。
+    # 需要换镜像时在 .env 里覆盖，例如自己的 fork：
+    #   MUSE2API_IMAGE=ghcr.io/<你的用户名>/muse2api:latest
+    # 需要本地从源码构建时改用构建覆盖层（见 docker-compose.build.yml）：
+    #   docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+    image: ${MUSE2API_IMAGE:-ghcr.io/czg86389-hub/muse2api:latest}
     container_name: muse2api
     init: true
     restart: always
