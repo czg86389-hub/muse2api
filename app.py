@@ -69,7 +69,7 @@ from store import (
     needs_one_tap_renewal,
 )
 from generation_timing import QueuePolicy, QueueSettings, TaskTiming
-from proxy import aggregate_traffic_stats, normalize_server, request_proxy_context, split_proxy_url
+from proxy import aggregate_traffic_stats, normalize_server, proxy_block_bg_enabled, request_proxy_context, split_proxy_url
 from thumbnails import (VIDEO_FORMATS, ThumbnailUnavailable, clear_thumbnail,
                         source_version, video_thumbnail)
 
@@ -3300,6 +3300,7 @@ def admin_traffic(_=Depends(auth)):
     """Proxy traffic relayed for all account browser sessions since startup, by target hostname only."""
     stats = aggregate_traffic_stats()
     stats["block_assets"] = traffic_saver_enabled()
+    stats["proxy_block_bg"] = proxy_block_bg_enabled()
     return stats
 
 

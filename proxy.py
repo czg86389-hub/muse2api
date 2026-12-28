@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 from contextlib import contextmanager
 import logging
+import os
 import ipaddress
 import select
 import socket
@@ -40,21 +41,24 @@ def target_host(method: bytes, target: bytes) -> str:
 
 
 def _blank_row() -> dict[str, int]:
-    return {"bytes_in": 0, "bytes_out": 0, "requests": 0}
+    return {"bytes_in": 0, "bytes_out": 0, "requests": 0, "blocked_requests": 0}
 
 
 def _summarize(rows: dict[str, dict[str, int]], limit: int = 20) -> dict:
     hosts = []
-    total_in = total_out = requests = 0
+    total_in = total_out = requests = blocked = 0
     for host, row in rows.items():
         total_in += row["bytes_in"]
         total_out += row["bytes_out"]
         requests += row["requests"]
+        row_blocked = row.get("blocked_requests", 0)
+        blocked += row_blocked
         hosts.append({"host": host, "bytes_in": row["bytes_in"], "bytes_out": row["bytes_out"],
-                      "total_bytes": row["bytes_in"] + row["bytes_out"], "requests": row["requests"]})
-    hosts.sort(key=lambda h: (-h["total_bytes"], h["host"]))
+                      "total_bytes": row["bytes_in"] + row["bytes_out"], "requests": row["requests"],
+                      "blocked_requests": row_blocked})
+    hosts.sort(key=lambda h: (-h["total_bytes"], -h["blocked_requests"], h["host"]))
     return {"total_bytes": total_in + total_out, "bytes_in": total_in, "bytes_out": total_out,
-            "requests": requests, "hosts": len(hosts), "top_hosts": hosts[:limit]}
+            "requests": requests, "blocked_requests": blocked, "hosts": len(hosts), "top_hosts": hosts[:limit]}
 
 
 def format_bytes(n: int) -> str:
@@ -90,6 +94,62 @@ def reset_traffic_stats() -> None:
     with _TRAFFIC_LOCK:
         _TRAFFIC_TOTALS.clear()
         _TRAFFIC_RELAYS.update(opened=0, closed=0)
+
+
+# ---------------- relay-level Chrome background / telemetry blocking ----------------
+# Chrome's own background services (component updates, autofill, safe browsing
+# updates, variations, GCM) are process-level and bypass page-level CDP blocking,
+# so they are refused here, before any connection to the paid upstream proxy.
+# Only exact hosts or their subdomains are matched; captcha and core business
+# hosts are explicitly protected and can never be blocked.
+DEFAULT_BLOCKED_BG_HOSTS = (
+    "update.googleapis.com",
+    "content-autofill.googleapis.com",
+    "optimizationguide-pa.googleapis.com",
+    "safebrowsing.googleapis.com",
+    "safebrowsing-cache.google.com",
+    "clientservices.googleapis.com",
+    "clients2.google.com",
+    "clients4.google.com",
+    "mtalk.google.com",
+    "googletagmanager.com",
+    "google-analytics.com",
+    "analytics.google.com",
+    "doubleclick.net",
+    "gvt1.com",
+)
+NEVER_BLOCKED_BG_HOSTS = (
+    "muse.ai",
+    "metaaivm.com",
+    "www.google.com",
+    "www.gstatic.com",
+    "recaptcha.net",
+    "hcaptcha.com",
+    "challenges.cloudflare.com",
+    "accounts.google.com",
+    "ipwho.is",
+    "ipapi.co",
+)
+_BG_BLOCK_OFF = ("0", "false", "no", "off")
+_BLOCKED_RESPONSE = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+
+
+def proxy_block_bg_enabled() -> bool:
+    return os.environ.get("MUSE2API_PROXY_BLOCK_BG", "1").strip().lower() not in _BG_BLOCK_OFF
+
+
+def _host_in(host: str, patterns) -> bool:
+    return any(host == p or host.endswith("." + p) for p in patterns)
+
+
+def is_blocked_bg_host(host) -> bool:
+    """True when the relay must refuse this target locally (no upstream connection)."""
+    if not proxy_block_bg_enabled():
+        return False
+    host = _safe_host(host)
+    if host == "unknown" or _host_in(host, NEVER_BLOCKED_BG_HOSTS):
+        return False
+    return _host_in(host, DEFAULT_BLOCKED_BG_HOSTS)
 
 
 def normalize_server(value: str) -> str:
@@ -191,6 +251,14 @@ class _RelayHandler(socketserver.BaseRequestHandler):
             if method != b"CONNECT" and urlsplit(target.decode("ascii")).scheme != "http":
                 return
             host = target_host(method, target)
+            if is_blocked_bg_host(host):
+                # Refuse locally: zero connections and zero bytes on the paid proxy.
+                relay.count_blocked(host)
+                try:
+                    client.sendall(_BLOCKED_RESPONSE)
+                except OSError:
+                    pass
+                return
             relay.count_request(host)
             headers = [line for line in lines[1:]
                        if line.split(b":", 1)[0].lower() not in
@@ -343,6 +411,18 @@ class HTTPProxyRelay:
                 self._traffic.setdefault(host, _blank_row())["requests"] += 1
             with _TRAFFIC_LOCK:
                 _TRAFFIC_TOTALS.setdefault(host, _blank_row())["requests"] += 1
+        except Exception:
+            pass
+
+    def count_blocked(self, host: str):
+        host = _safe_host(host)
+        try:
+            with self._traffic_lock:
+                row = self._traffic.setdefault(host, _blank_row())
+                row["blocked_requests"] = row.get("blocked_requests", 0) + 1
+            with _TRAFFIC_LOCK:
+                row = _TRAFFIC_TOTALS.setdefault(host, _blank_row())
+                row["blocked_requests"] = row.get("blocked_requests", 0) + 1
         except Exception:
             pass
 

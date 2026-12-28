@@ -361,6 +361,185 @@ class AdminTrafficTests(unittest.TestCase):
         self.assertNotIn(key, r.body.decode())
 
 
+# ---------------- relay-level background / telemetry blocking ----------------
+class CountingProxy(MockProxy):
+    """Mock upstream that also counts accepted TCP connections."""
+
+    def __init__(self):
+        super().__init__()
+        self.connections = 0
+        server = self.server
+        owner = self
+        original = server.get_request
+
+        def counting_get_request():
+            owner.connections += 1
+            return original()
+
+        server.get_request = counting_get_request
+
+
+def connect_tunnel(relay, host):
+    with socket.create_connection(("127.0.0.1", relay_port(relay)), timeout=5) as s:
+        s.sendall(f"CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n".encode())
+        head = bytearray()
+        while not head.endswith(b"\r\n\r\n"):
+            chunk = s.recv(1)
+            if not chunk:
+                break
+            head.extend(chunk)
+        rest = read_until_close(s)
+    return bytes(head) + rest
+
+
+class RelayBackgroundBlockTests(unittest.TestCase):
+    BLOCKED = ("update.googleapis.com", "content-autofill.googleapis.com",
+               "www.googletagmanager.com", "edgedl.me.gvt1.com")
+    ALLOWED = ("muse.ai", "www.google.com", "www.gstatic.com",
+               "challenges.cloudflare.com", "ipwho.is")
+
+    def setUp(self):
+        proxy.reset_traffic_stats()
+        self.env = patch.dict(os.environ, {}, clear=False)
+        self.env.start()
+        os.environ.pop("MUSE2API_PROXY_BLOCK_BG", None)
+        self.mock = CountingProxy()
+
+    def tearDown(self):
+        self.mock.close()
+        self.env.stop()
+
+    def test_blocked_hosts_get_403_locally_without_upstream_connection(self):
+        relay = HTTPProxyRelay(self.mock.config)
+        try:
+            for host in self.BLOCKED:
+                resp = connect_tunnel(relay, host)
+                self.assertEqual(resp, b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", host)
+            # plain http proxy request to a blocked host is refused too
+            with socket.create_connection(("127.0.0.1", relay_port(relay)), timeout=5) as s:
+                s.sendall(b"GET http://www.google-analytics.com/collect HTTP/1.1\r\nHost: www.google-analytics.com\r\n\r\n")
+                self.assertTrue(read_until_close(s).startswith(b"HTTP/1.1 403 Forbidden"))
+            time.sleep(0.2)
+            self.assertEqual(self.mock.connections, 0)
+            stats = relay.traffic_stats()
+            self.assertEqual(stats["blocked_requests"], len(self.BLOCKED) + 1)
+            self.assertEqual(stats["requests"], 0)
+            self.assertEqual(stats["total_bytes"], 0)
+            by_host = {h["host"]: h for h in stats["top_hosts"]}
+            for host in self.BLOCKED:
+                self.assertEqual(by_host[host]["blocked_requests"], 1)
+                self.assertEqual(by_host[host]["requests"], 0)
+        finally:
+            relay.close()
+        agg = proxy.aggregate_traffic_stats()
+        self.assertEqual(agg["blocked_requests"], len(self.BLOCKED) + 1)
+        self.assertEqual(agg["total_bytes"], 0)
+
+    def test_allowed_hosts_tunnel_normally(self):
+        relay = HTTPProxyRelay(self.mock.config)
+        try:
+            for host in self.ALLOWED:
+                with socket.create_connection(("127.0.0.1", relay_port(relay)), timeout=5) as s:
+                    s.sendall(f"CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n".encode())
+                    head = bytearray()
+                    while not head.endswith(b"\r\n\r\n"):
+                        head.extend(s.recv(1))
+                    self.assertIn(b"200", bytes(head), host)
+                    s.sendall(self.mock.server.tunnel_request)
+                    self.assertEqual(read_until_close(s), self.mock.server.tunnel_response, host)
+            time.sleep(0.2)
+            self.assertEqual(self.mock.connections, len(self.ALLOWED))
+            stats = relay.traffic_stats()
+            self.assertEqual(stats["requests"], len(self.ALLOWED))
+            self.assertEqual(stats["blocked_requests"], 0)
+        finally:
+            relay.close()
+
+    def test_matching_is_targeted_and_protects_captcha(self):
+        for host in ("update.googleapis.com", "UPDATE.GOOGLEAPIS.COM.", "redirector.gvt1.com",
+                     "region1.google-analytics.com", "stats.g.doubleclick.net", "clients4.google.com",
+                     "mtalk.google.com", "analytics.google.com"):
+            self.assertTrue(proxy.is_blocked_bg_host(host), host)
+        for host in ("muse.ai", "www.muse.ai", "api.metaaivm.com", "www.google.com", "www.gstatic.com",
+                     "fonts.gstatic.com", "recaptcha.net", "www.recaptcha.net", "hcaptcha.com",
+                     "newassets.hcaptcha.com", "challenges.cloudflare.com", "accounts.google.com",
+                     "ipwho.is", "ipapi.co", "googleapis.com", "google.com", "notgvt1.com",
+                     "gvt1.com.evil.example", "unknown", ""):
+            self.assertFalse(proxy.is_blocked_bg_host(host), host)
+
+    def test_env_toggle_disables_blocking(self):
+        for value in ("0", "false", "no", "off", "OFF"):
+            os.environ["MUSE2API_PROXY_BLOCK_BG"] = value
+            self.assertFalse(proxy.proxy_block_bg_enabled(), value)
+            self.assertFalse(proxy.is_blocked_bg_host("update.googleapis.com"), value)
+        os.environ["MUSE2API_PROXY_BLOCK_BG"] = "0"
+        relay = HTTPProxyRelay(self.mock.config)
+        try:
+            with socket.create_connection(("127.0.0.1", relay_port(relay)), timeout=5) as s:
+                s.sendall(b"CONNECT update.googleapis.com:443 HTTP/1.1\r\nHost: update.googleapis.com:443\r\n\r\n")
+                head = bytearray()
+                while not head.endswith(b"\r\n\r\n"):
+                    head.extend(s.recv(1))
+                self.assertIn(b"200", bytes(head))
+                s.sendall(self.mock.server.tunnel_request)
+                self.assertEqual(read_until_close(s), self.mock.server.tunnel_response)
+            time.sleep(0.2)
+            self.assertEqual(self.mock.connections, 1)
+            self.assertEqual(relay.traffic_stats()["blocked_requests"], 0)
+        finally:
+            relay.close()
+        os.environ["MUSE2API_PROXY_BLOCK_BG"] = "1"
+        self.assertTrue(proxy.proxy_block_bg_enabled())
+
+
+class ChromeLaunchFlagTests(unittest.TestCase):
+    REQUIRED = ("--disable-background-networking", "--disable-component-update", "--disable-default-apps",
+                "--disable-sync", "--metrics-recording-only", "--no-default-browser-check",
+                "--disable-domain-reliability", "--disable-client-side-phishing-detection",
+                "--safebrowsing-disable-auto-update", "--disable-blink-features=AutomationControlled")
+
+    def test_launch_args_disable_background_networking(self):
+        import tempfile
+        import shutil
+        from types import SimpleNamespace
+        tmp = tempfile.mkdtemp(prefix="muse-bg-launch-")
+        captured = []
+
+        class FakeProc:
+            def poll(self):
+                return None
+
+        def fake_popen(args, **kwargs):
+            captured.append(list(args))
+            return FakeProc()
+
+        cfg = SimpleNamespace(profile_dir=tmp, data_dir=os.path.join(tmp, "data"),
+                              download_dir=os.path.join(tmp, "dl"), cdp_port=1, login_wait=5,
+                              chromium="chrome", home_dir=tmp, extra_path="")
+        try:
+            eng = engine.MuseEngine(cfg)
+            with patch.object(engine.subprocess, "Popen", side_effect=fake_popen), \
+                    patch.object(engine, "CDP", return_value=object()):
+                # http_json fails first (no reusable CDP); after Popen it succeeds.
+                calls = {"n": 0}
+
+                def fake_http_json(*a, **k):
+                    calls["n"] += 1
+                    if calls["n"] == 1:
+                        raise OSError("offline")
+                    return {"webSocketDebuggerUrl": "ws://x"}
+
+                with patch.object(engine, "http_json", side_effect=fake_http_json):
+                    eng.start()
+            self.assertEqual(len(captured), 1)
+            for flag in self.REQUIRED:
+                self.assertIn(flag, captured[0], flag)
+        finally:
+            log_f = getattr(eng, "_log", None) if "eng" in locals() else None
+            if log_f:
+                log_f.close()
+            shutil.rmtree(tmp, ignore_errors=True)
+
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
     unittest.main(verbosity=2)
