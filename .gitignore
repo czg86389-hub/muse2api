@@ -32,6 +32,7 @@ wheels/
 # Runtime & User Data
 .muse2api-key-*
 data/accounts.json
+data/fingerprints.json
 data/tasks.json
 data/.installed_sha
 data/debug-*.json
@@ -65,3 +66,6 @@ Thumbs.db
 
 # Independent generation queue settings
 data/generation-queue.json
+data/invites.json
+data/invites.json.lock
+data/invites.json.corrupt.*

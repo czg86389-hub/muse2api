@@ -853,6 +853,62 @@
         <tbody id="poolBody"><tr><td colspan="10" class="empty">加载中…</td></tr></tbody>
       </table></div>
     </div>
+
+    <div class="card" id="invitePoolCard">
+      <div class="card-bar">
+        <div class="card-bar-left">
+          <h3 style="margin:0">邀请码池 <span class="tag" id="inviteCount">0</span></h3>
+          <span class="badge mute" id="inviteAutoBadge" style="font-size:11px">自动兑换：关闭</span>
+        </div>
+        <div class="card-bar-right">
+          <button class="secondary" id="btnInviteScanAll" onclick="scanInvites('')" style="font-size:12px;padding:6px 14px">从账号抓取邀请码</button>
+          <button class="ghost mini" onclick="loadInvites()">刷新</button>
+        </div>
+      </div>
+      <div class="hint">从已登录 Muse 账号的邀请信息（<code>GET /api/hatch/invite</code>）只读抓取该账号自己的邀请码并入池；也可粘贴文本自动识别导入。兑换通过 <code>POST /api/hatch/invite-code/redeem</code> 完成，使用目标账号自己的代理与指纹。Muse 仅允许加入 48 小时内且尚未兑换过的账号兑换。</div>
+      <div class="stats" id="inviteStats" style="margin:10px 0">
+        <div class="stat b"><div class="stat-body"><div class="k">总数</div><div class="v" id="invTotal">0</div></div></div>
+        <div class="stat g"><div class="stat-body"><div class="k">未使用</div><div class="v" id="invUnused">0</div></div></div>
+        <div class="stat y"><div class="stat-body"><div class="k">已使用</div><div class="v" id="invUsed">0</div></div></div>
+        <div class="stat r"><div class="stat-body"><div class="k">无效</div><div class="v" id="invInvalid">0</div></div></div>
+      </div>
+      <div class="add-acc-grid">
+        <div class="add-acc-cookie">
+          <label>批量导入邀请码（每行一个，或粘贴包含邀请码的分享文本）</label>
+          <textarea id="inviteImportText" rows="3" placeholder="ABC123&#10;Code: W3AGUE&#10;https://muse.ai/invite/XXXXXX"></textarea>
+        </div>
+        <div class="add-acc-side">
+          <div>
+            <label>只抓取某个账号（可选）</label>
+            <select id="inviteScanAccount"><option value="">全部启用账号</option></select>
+          </div>
+          <div class="add-acc-actions">
+            <button class="primary-lg" onclick="importInvites()">识别并导入</button>
+            <button class="ghost" onclick="scanInvites(document.getElementById('inviteScanAccount').value)">抓取所选账号</button>
+          </div>
+        </div>
+      </div>
+      <div class="add-acc-grid" style="margin-top:10px">
+        <div>
+          <label>一键兑换：目标账号</label>
+          <select id="inviteRedeemAccount"></select>
+        </div>
+        <div>
+          <label>邀请码（留空则自动取下一个未使用的）</label>
+          <input type="text" id="inviteRedeemCode" placeholder="留空自动选择">
+        </div>
+        <div class="add-acc-actions">
+          <button class="primary-lg" id="btnInviteRedeem" onclick="redeemInvite()">一键兑换</button>
+        </div>
+      </div>
+      <div class="hint" id="inviteMsg" style="margin-top:8px"></div>
+      <div class="tblwrap"><table>
+        <thead><tr>
+          <th>邀请码</th><th>状态</th><th>来源</th><th>来源账号</th><th>使用者</th><th>发现时间</th><th>使用时间</th><th>备注</th><th>操作</th>
+        </tr></thead>
+        <tbody id="inviteBody"><tr><td colspan="9" class="empty">加载中…</td></tr></tbody>
+      </table></div>
+    </div>
   </section>
 
   <!-- ==================== 获取 Cookie ==================== -->
@@ -2934,6 +2990,105 @@ async function delAcc(id, label){
   }catch(e){ toast('删除失败：' + e.message, 'bad'); }
 }
 
+// ==================== 邀请码池 ====================
+let INVITE_ACCOUNTS = [];
+function inviteTime(ts){
+  if (!ts) return '—';
+  try { return new Date(ts * 1000).toLocaleString(); } catch(e){ return String(ts); }
+}
+function inviteMsg(text, bad){
+  const el = $('inviteMsg');
+  if (el) { el.textContent = text || ''; el.style.color = bad ? 'var(--danger, #e5484d)' : ''; }
+}
+function fillInviteAccountSelects(accounts){
+  INVITE_ACCOUNTS = accounts || [];
+  const label = a => (a.label ? a.label + ' (' + a.id + ')' : a.id) + (a.enabled === false ? ' [已禁用]' : '');
+  const scan = $('inviteScanAccount'), red = $('inviteRedeemAccount');
+  if (scan) {
+    const cur = scan.value;
+    scan.innerHTML = '<option value="">全部启用账号</option>' + INVITE_ACCOUNTS.map(a => '<option value="' + esc(a.id) + '">' + esc(label(a)) + '</option>').join('');
+    scan.value = cur;
+  }
+  if (red) {
+    const cur = red.value;
+    red.innerHTML = INVITE_ACCOUNTS.length ? INVITE_ACCOUNTS.map(a => '<option value="' + esc(a.id) + '">' + esc(label(a)) + '</option>').join('') : '<option value="">没有账号</option>';
+    if (cur) red.value = cur;
+  }
+}
+function renderInvites(data){
+  const st = data.stats || {};
+  $('invTotal').textContent = st.total || 0;
+  $('invUnused').textContent = st.unused || 0;
+  $('invUsed').textContent = st.used || 0;
+  $('invInvalid').textContent = st.invalid || 0;
+  $('inviteCount').textContent = st.total || 0;
+  const badge = $('inviteAutoBadge');
+  if (badge) badge.textContent = '自动兑换：' + (data.auto_redeem ? '开启' : '关闭');
+  fillInviteAccountSelects(data.accounts || []);
+  const names = {unused: '<span class="badge ok">未使用</span>', used: '<span class="badge mute">已使用</span>', invalid: '<span class="badge bad">无效</span>'};
+  const list = data.invites || [];
+  $('inviteBody').innerHTML = list.length ? list.map(r => '<tr>'
+    + '<td><code>' + esc(r.code) + '</code></td>'
+    + '<td>' + (names[r.status] || esc(r.status)) + (r.uses_remaining != null ? ' <span class="mono">剩' + esc(r.uses_remaining) + (r.max_uses != null ? '/' + esc(r.max_uses) : '') + '</span>' : '') + '</td>'
+    + '<td>' + (r.source === 'scan' ? '账号抓取' : '手动导入') + '</td>'
+    + '<td>' + esc(r.source_account_id || '—') + '</td>'
+    + '<td>' + esc(r.used_by_account_id || '—') + '</td>'
+    + '<td>' + esc(inviteTime(r.discovered_at)) + '</td>'
+    + '<td>' + esc(inviteTime(r.used_at)) + '</td>'
+    + '<td>' + esc(r.note || '') + '</td>'
+    + '<td><button class="ghost mini" data-code="' + esc(r.code) + '" onclick="deleteInvite(this.dataset.code)">删除</button></td>'
+    + '</tr>').join('') : '<tr><td colspan="9" class="empty">邀请码池为空</td></tr>';
+}
+async function loadInvites(){
+  if (!$('inviteBody')) return;
+  try { renderInvites(await api('/admin/invites')); }
+  catch(e){ $('inviteBody').innerHTML = '<tr><td colspan="9" class="empty">' + esc(e.message) + '</td></tr>'; }
+}
+async function importInvites(){
+  const text = $('inviteImportText').value || '';
+  if (!text.trim()) { inviteMsg('请先粘贴邀请码文本', true); return; }
+  try {
+    const r = await api('/admin/invites/import', {method: 'POST', body: JSON.stringify({text})});
+    inviteMsg('识别到 ' + r.recognized.length + ' 个，新增 ' + r.added_count + ' 个，重复 ' + r.duplicate_count + ' 个');
+    $('inviteImportText').value = '';
+    await loadInvites();
+  } catch(e){ inviteMsg(e.message, true); }
+}
+async function scanInvites(accountId){
+  const btn = $('btnInviteScanAll');
+  if (btn) btn.disabled = true;
+  inviteMsg('正在从账号抓取邀请码…');
+  try {
+    const r = await api('/admin/invites/scan', {method: 'POST', body: JSON.stringify(accountId ? {account_id: accountId} : {})});
+    const parts = (r.results || []).map(x => x.account_id + '：' + (x.ok ? ('找到 ' + (x.found || []).length + ' 个，新增 ' + (x.added || []).length + ' 个'
+      + (x.has_redeemed_invite_code === true ? '（该账号已兑换过邀请码）' : '')) : ('失败 ' + (x.error || ''))));
+    inviteMsg(parts.join('；') || '没有结果', !(r.results || []).every(x => x.ok));
+    renderInvites(Object.assign({}, r, {accounts: INVITE_ACCOUNTS}));
+  } catch(e){ inviteMsg(e.message, true); }
+  finally { if (btn) btn.disabled = false; }
+}
+async function redeemInvite(){
+  const aid = $('inviteRedeemAccount').value;
+  const code = ($('inviteRedeemCode').value || '').trim();
+  if (!aid) { inviteMsg('请选择目标账号', true); return; }
+  if (!confirm('确认为账号 ' + aid + ' 兑换' + (code ? '邀请码 ' + code : '下一个未使用的邀请码') + '？')) return;
+  const btn = $('btnInviteRedeem');
+  if (btn) btn.disabled = true;
+  inviteMsg('正在兑换…');
+  try {
+    const r = await api('/admin/invites/redeem', {method: 'POST', body: JSON.stringify({account_id: aid, code: code || undefined})});
+    const outcomeText = {success: '兑换成功', invalid: '邀请码无效', already_redeemed: '该账号已兑换过邀请码', window_expired: '已超过可兑换时间窗口', retry: '暂时无法兑换，请稍后重试', own_code: '不能兑换账号自己的邀请码', error: '兑换失败'}[r.outcome] || r.outcome;
+    inviteMsg((r.code ? r.code + ' → ' : '') + outcomeText + (r.reason && r.outcome !== 'success' ? '（' + r.reason + '）' : ''), r.outcome !== 'success');
+    await loadInvites();
+  } catch(e){ inviteMsg(e.message, true); }
+  finally { if (btn) btn.disabled = false; }
+}
+async function deleteInvite(code){
+  if (!confirm('删除邀请码 ' + code + '？')) return;
+  try { await api('/admin/invites/' + encodeURIComponent(code), {method: 'DELETE'}); await loadInvites(); }
+  catch(e){ inviteMsg(e.message, true); }
+}
+
 /* ================= 任务记录 ================= */
 let allTasks = [];
 let taskPage = 1;
@@ -3603,7 +3758,7 @@ async function loadStatus(){
   }
 }
 
-function refreshAll(){ loadStatus(); loadPool(); loadApikey(); loadRepoStatus(false); }
+function refreshAll(){ loadStatus(); loadPool(); loadInvites(); loadApikey(); loadRepoStatus(false); }
 
 refreshAll();
 setInterval(() => {
