@@ -2795,14 +2795,23 @@ class MuseEngine:
         }
     """
 
+    # 上传控件可能在输入区就绪后才挂载（muse.ai 前端按需渲染）：有界轮询等待控件出现，
+    # 超时仍找不到才按原错误终止。
+    UPLOAD_CONTROL_WAIT_SECONDS = 10.0
+    UPLOAD_CONTROL_POLL_SECONDS = 0.25
+
     _FILE_INPUT_JS = "(function(){" + _COMPOSER_ROOTS_JS + """
-        var inputs = Array.from(document.querySelectorAll('input[type="file"]'));
+        var bubble = '[class*=chat-user-bubble], [class*="group/msg"], [class*=hatch-chat-groupable-bubble]';
         var roots = __composerRoots();
-        for (var r of roots) {
-            var hit = inputs.find(function(x){ return r.contains(x); });
-            if (hit) return hit;
-        }
-        return null;
+        if (!roots.length) return null;
+        var inputs = Array.from(document.querySelectorAll('input[type="file"]'))
+            .filter(function(x){ return !x.closest(bubble); });
+        var hits = inputs.filter(function(x){
+            return roots.some(function(r){ return r.contains(x); });
+        });
+        // 只接受唯一、明确属于当前输入区的上传控件；找不到或多义都返回 null（不猜、不扩大到全页）。
+        if (hits.length !== 1) return null;
+        return hits[0];
     })()"""
 
     _ATTACHED_COUNT_JS = "(function(){" + _COMPOSER_ROOTS_JS + """
@@ -2878,12 +2887,22 @@ class MuseEngine:
         return out, extra_hashes
 
     def _set_input_files(self, paths: list[str]):
-        """用 CDP 直接把磁盘文件交给上传控件（大视频不再经 base64 注入页面）。"""
-        res = self.page.send("Runtime.evaluate", {
-            "expression": self._FILE_INPUT_JS, "returnByValue": False})
-        object_id = (res.get("result", {}).get("result", {}) or {}).get("objectId")
-        if not object_id:
-            raise MuseGenerationError("找不到上传控件，已停止生成")
+        """用 CDP 直接把磁盘文件交给上传控件（大视频不再经 base64 注入页面）。
+
+        输入区就绪后上传控件可能延迟挂载：有界轮询等待当前输入区唯一的上传控件出现，
+        超时仍找不到才报错终止（只查 composer，不扩大范围，多义时不猜）。
+        """
+        deadline = time.monotonic() + self.UPLOAD_CONTROL_WAIT_SECONDS
+        object_id = None
+        while True:
+            res = self.page.send("Runtime.evaluate", {
+                "expression": self._FILE_INPUT_JS, "returnByValue": False})
+            object_id = (res.get("result", {}).get("result", {}) or {}).get("objectId")
+            if object_id:
+                break
+            if time.monotonic() >= deadline:
+                raise MuseGenerationError("找不到上传控件，已停止生成")
+            time.sleep(self.UPLOAD_CONTROL_POLL_SECONDS)
         self.page.send("DOM.setFileInputFiles",
                        {"files": paths, "objectId": object_id}, timeout=60)
 
