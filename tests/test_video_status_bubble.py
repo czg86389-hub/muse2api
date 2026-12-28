@@ -45,6 +45,8 @@ class FakeClock:
     def time(self):
         return self.now
 
+    monotonic = time
+
     def sleep(self, seconds):
         self.now += seconds
 
