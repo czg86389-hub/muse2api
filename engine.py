@@ -39,6 +39,23 @@ import fingerprint
 
 log = logging.getLogger("muse2api")
 
+
+def _invite_int(value):
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, str):
+        raw = value.strip()
+        if raw.isdigit() or (raw.startswith("-") and raw[1:].isdigit()):
+            try:
+                return int(raw)
+            except ValueError:
+                return None
+    return None
+
 ATT_SEL = '[data-testid^="hatch-chat-attachment-presentation-"]'
 # 参考素材上限对齐 muse.ai 网页端（maxFilesPerUpload=10 / maxFileSize=40 MiB /
 # maxVideoDurationSeconds=120）。常量名沿用 *_IMAGES，但统计的是全部素材。
@@ -1208,12 +1225,15 @@ class MuseEngine:
         except Exception as e:  # noqa: BLE001
             log.warning("保存轮换后的 cookie 失败 %s: %s", account_id, e)
 
-    def _apply_account_fingerprint(self, page, account_id: str | None):
-        """为该账号应用持久化的独立浏览器指纹（UA/Client Hints、视口、时区、语言、注入脚本）。"""
+    def _apply_account_fingerprint(self, page, account_id: str | None, proxy: dict | None = None):
+        """为该账号应用持久化的独立浏览器指纹（UA/Client Hints、视口、时区、语言、注入脚本）。
+
+        传入 proxy 时，档案时区会按该代理出口 IP 所在地对齐（带缓存，失败沿用原时区）。
+        """
         if not fingerprint.fingerprint_enabled(self.cfg):
             return None
         try:
-            profile = fingerprint.get_profile(self.cfg, account_id)
+            profile = fingerprint.get_profile(self.cfg, account_id, proxy=proxy)
             fingerprint.apply_to_page(page, profile)
             return profile
         except Exception as e:  # noqa: BLE001
@@ -1270,7 +1290,7 @@ class MuseEngine:
         self.page = page  # Cleanup must also own pages that never become ready.
         self._ensure_local().proxy_config = proxy
         # 指纹覆盖必须在首次 Page.navigate 之前注入，且在该账号独立 BrowserContext 的页面会话上生效
-        self._apply_account_fingerprint(page, account_id)
+        self._apply_account_fingerprint(page, account_id, proxy=proxy)
         self._apply_cookies(page, cookies, expires)
         page.send("Page.navigate", {"url": "https://muse.ai/thread/new"})
         _raw_lw = getattr(self.cfg, "login_wait", None)
@@ -1283,6 +1303,7 @@ class MuseEngine:
             first_wait = min(first_nav_cap, login_wait * 0.5)
             if self._wait_ws_ready(page, timeout=first_wait):
                 self.current_acc_id = account_id
+                self.maybe_auto_redeem_invite(account_id)
                 return page
             try:
                 early_body = (page.js("document.body ? document.body.innerText.slice(0,1200) : ''") or "").lower()
@@ -1302,14 +1323,26 @@ class MuseEngine:
                     pass
                 if self._wait_ws_ready(page, timeout=rest_wait):
                     self.current_acc_id = account_id
+                    self.maybe_auto_redeem_invite(account_id)
                     return page
         elif self._wait_ws_ready(page, timeout=login_wait):
             self.current_acc_id = account_id
+            self.maybe_auto_redeem_invite(account_id)
             return page
         try:
             body = (page.js("document.body ? document.body.innerText.slice(0,1200) : ''") or "").lower()
         except Exception:
             body = ""
+        # 邀请码门槛页可能没有聊天输入框：开启自动兑换时先尝试兑换一次，成功后再等待页面就绪
+        auto = self.maybe_auto_redeem_invite(account_id) if self.auto_redeem_enabled() else None
+        if auto and auto.get("outcome") == "success":
+            try:
+                page.send("Page.navigate", {"url": "https://muse.ai/thread/new"})
+            except Exception:
+                pass
+            if self._wait_ws_ready(page, timeout=15.0):
+                self.current_acc_id = account_id
+                return page
         self._close_page()
         if proxy and re.search(r"err_(?:proxy|tunnel)|proxy authentication|代理认证失败", body, re.I):
             raise MuseProxyError("账号代理浏览器连接失败，请检查节点或认证；未回退直连")
@@ -3173,3 +3206,343 @@ class MuseEngine:
                 f.write(str(info))
         except Exception:  # noqa: BLE001
             pass
+
+    # ---------------- 邀请码：抓取与兑换 ----------------
+    # muse.ai 实测（2026-12 前端 bundle + 已登录账号只读验证）：
+    #   GET  /api/hatch/invite            → 当前账号的邀请信息
+    #        {invite_state: ELIGIBLE|EXHAUSTED|NOT_ELIGIBLE, code, invite_link,
+    #         max_uses, use_count, uses_remaining, has_redeemed_invite_code, ...}
+    #        code 为 6~16 位大写字母数字（前端规范化 trim().toUpperCase()，^[A-Z0-9]{6,16}$）
+    #   POST /api/hatch/invite-code/redeem {code, supportsRedemptionStatus: true}
+    #        成功 {success: true, redemptionStatus: redeemed|pending}
+    #        失败 {success: false, reason: invalid|used_up|revoked|already_redeemed|
+    #              window_expired|rate_limited|unavailable}
+    #   兑换入口：Settings → General →「Redeem invite code」，仅当本账号尚未兑换过
+    #   （has_redeemed_invite_code=false）时显示；已兑换账号看不到该入口。
+    _INVITE_CODE_RE = re.compile(r"^[A-Z0-9]{6,16}$")
+
+    def _invite_fetch(self, path: str, method: str = "GET", body: dict | None = None,
+                      timeout: float = 30.0) -> dict:
+        """在该账号自己的页面上下文里同源 fetch（沿用该账号代理、指纹与 cookie）。"""
+        opts = {"method": method, "cache": "no-store", "credentials": "same-origin"}
+        if body is not None:
+            opts["headers"] = {"Content-Type": "application/json"}
+            opts["body"] = json.dumps(body)
+        expr = ("(async()=>{try{const r=await fetch(%s,%s);const t=await r.text();"
+                "return JSON.stringify({status:r.status,text:t.slice(0,20000)});}"
+                "catch(e){return JSON.stringify({status:0,error:String(e&&e.name||e)});}})()"
+                % (json.dumps(path), json.dumps(opts)))
+        raw = self.page.js(expr, await_promise=True, timeout=timeout)
+        try:
+            res = json.loads(raw) if isinstance(raw, str) else {}
+        except ValueError:
+            res = {}
+        payload = None
+        text = res.get("text")
+        if isinstance(text, str) and text.strip():
+            try:
+                payload = json.loads(text)
+            except ValueError:
+                payload = None
+        return {"status": int(res.get("status") or 0), "json": payload,
+                "error": res.get("error")}
+
+    @staticmethod
+    def _invite_int(value):
+        return _invite_int(value)
+
+    @staticmethod
+    def _normalize_invite_code(value) -> str | None:
+        if not isinstance(value, str):
+            return None
+        code = value.strip().upper()
+        return code if MuseEngine._INVITE_CODE_RE.match(code) else None
+
+    def _extract_invite_codes_from_page(self) -> list[str]:
+        """DOM 兜底：从页面可见文本 / 输入框 / 链接中识别邀请码。"""
+        import invites
+        try:
+            blob = self.page.js("""(() => {
+                const parts = [document.body ? (document.body.innerText || '') : ''];
+                for (const e of document.querySelectorAll('input,textarea')) {
+                    const hint = ((e.getAttribute('aria-label') || '') + ' ' + (e.getAttribute('placeholder') || '') + ' ' + (e.name || ''));
+                    if (e.value && /invitation code|invite code|邀请码|邀請碼/i.test(hint)) parts.push('Code: ' + e.value);
+                }
+                for (const a of document.querySelectorAll('a[href]')) parts.push(a.getAttribute('href') || '');
+                return parts.join('\\n').slice(0, 20000);
+            })()""") or ""
+        except Exception:  # noqa: BLE001
+            return []
+        # 页面正文噪声较多：只接受带标签（Code:/邀请码）或链接形式的邀请码
+        codes = []
+        for m in invites._LABELED_RE.finditer(blob):
+            c = self._normalize_invite_code(m.group(1))
+            if c and c not in codes:
+                codes.append(c)
+        for m in invites._LINK_RE.finditer(blob):
+            c = self._normalize_invite_code(m.group(1))
+            if c and c not in codes:
+                codes.append(c)
+        return codes
+
+    def scan_account_invites(self, account: dict) -> dict:
+        """读取一个账号在 muse.ai 上的邀请码（只读 GET，不生成、不兑换）。"""
+        aid = account.get("id")
+        self._close_page()
+        self._ensure_local().invite_busy = True
+        try:
+            self.ensure_page(account.get("cookies") or {}, account.get("cookies_exp"),
+                             account_id=aid)
+            res = self._invite_fetch("/api/hatch/invite", "GET")
+            data = res.get("json") if isinstance(res.get("json"), dict) else None
+            records: list[dict] = []
+            info: dict = {"http_status": res.get("status"), "via": None}
+            if res.get("status") == 200 and data is not None:
+                info.update({
+                    "invite_state": data.get("invite_state"),
+                    "has_redeemed_invite_code": data.get("has_redeemed_invite_code"),
+                    "max_uses": data.get("max_uses"),
+                    "use_count": data.get("use_count"),
+                    "uses_remaining": data.get("uses_remaining"),
+                })
+                code = self._normalize_invite_code(data.get("code"))
+                if code:
+                    state = str(data.get("invite_state") or "").upper()
+                    remaining = _invite_int(data.get("uses_remaining"))
+                    max_uses = _invite_int(data.get("max_uses"))
+                    use_count = _invite_int(data.get("use_count"))
+                    exhausted = state == "EXHAUSTED" or remaining == 0
+                    note = f"muse_state={state or 'unknown'}"
+                    if use_count is not None and max_uses is not None:
+                        note += f"; uses={use_count}/{max_uses}"
+                    records.append({"code": code, "status": "used" if exhausted else "unused",
+                                    "source_account_id": aid, "muse_status": state or None,
+                                    "note": note, "max_uses": max_uses,
+                                    "uses_remaining": remaining, "use_count": use_count})
+                    info["via"] = "api"
+                    info["uses_remaining"] = remaining
+            if not records and res.get("status") == 200:
+                for code in self._extract_invite_codes_from_page():
+                    records.append({"code": code, "status": "unused",
+                                    "source_account_id": aid, "muse_status": None,
+                                    "note": "dom"})
+                if records:
+                    info["via"] = "dom"
+            if res.get("status") in (401, 403):
+                info["error"] = "Muse 返回未授权，账号会话可能已失效"
+            elif res.get("status") == 0:
+                info["error"] = "邀请接口请求失败"
+            elif res.get("status") != 200:
+                info["error"] = f"邀请接口返回 HTTP {res.get('status')}"
+            return {"account_id": aid, "invites": records, **info}
+        finally:
+            self._ensure_local().invite_busy = False
+            self._close_page()
+
+    @staticmethod
+    def _classify_redeem_response(status: int, payload) -> dict:
+        """把兑换接口响应归类为 outcome。"""
+        data = payload if isinstance(payload, dict) else {}
+        if status == 0:
+            return {"outcome": "error", "reason": "network"}
+        if data.get("success") is True and 200 <= status < 300:
+            rs = data.get("redemptionStatus")
+            return {"outcome": "success", "reason": rs if rs in ("redeemed", "pending") else "redeemed"}
+        reason = data.get("reason") if isinstance(data.get("reason"), str) else None
+        if status == 401:
+            return {"outcome": "error", "reason": "unauthorized"}
+        if reason in ("invalid", "used_up", "revoked"):
+            return {"outcome": "invalid", "reason": reason}
+        if reason == "already_redeemed":
+            return {"outcome": "already_redeemed", "reason": reason}
+        if reason == "window_expired":
+            return {"outcome": "window_expired", "reason": reason}
+        if reason == "rate_limited" or status == 429:
+            return {"outcome": "retry", "reason": "rate_limited"}
+        if reason == "unavailable" or status == 403 or status >= 500:
+            return {"outcome": "retry", "reason": reason or f"http_{status}"}
+        if status == 404:
+            return {"outcome": "no_api", "reason": "http_404"}
+        return {"outcome": "error", "reason": reason or f"http_{status}"}
+
+    _INVITE_GATE_JS = r"""(() => {
+        const vis = e => e.getClientRects().length > 0;
+        const inputs = [...document.querySelectorAll('input,textarea')].filter(vis);
+        const hit = inputs.find(e => /invitation code|invite code|邀请码|邀請碼/i.test(
+            (e.getAttribute('aria-label') || '') + ' ' + (e.getAttribute('placeholder') || '') + ' ' + (e.name || '')));
+        const t = document.body ? (document.body.innerText || '') : '';
+        const text = /enter invitation code|redeem (an |a )?invite code|redeem a code|have an invite code|输入邀请码|輸入邀請碼/i.test(t);
+        const chat = !!document.querySelector('textarea');
+        const path = location.pathname || '';
+        return JSON.stringify({gate: !!hit || (text && !chat), input: !!hit, path});
+    })()"""
+
+    def _redeem_invite_via_dom(self, code: str) -> dict:
+        """API 不可用时的兜底：在页面上的邀请码输入框填入并提交，读取反馈文本。"""
+        fill = """(() => {
+            const vis = e => e.getClientRects().length > 0;
+            const inputs = [...document.querySelectorAll('input,textarea')].filter(vis);
+            const el = inputs.find(e => /invitation code|invite code|邀请码|邀請碼/i.test(
+                (e.getAttribute('aria-label') || '') + ' ' + (e.getAttribute('placeholder') || '') + ' ' + (e.name || '')));
+            if (!el) return false;
+            el.focus();
+            const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+            Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, %s);
+            el.dispatchEvent(new Event('input', {bubbles: true}));
+            el.dispatchEvent(new Event('change', {bubbles: true}));
+            return true;
+        })()""" % json.dumps(code)
+        try:
+            if not self.page.js(fill):
+                return {"outcome": "error", "reason": "no_input"}
+            time.sleep(0.4)
+            clicked = self.page.js("""(() => {
+                const vis = e => e.getClientRects().length > 0;
+                const b = [...document.querySelectorAll('button,[role=button]')].filter(vis)
+                    .find(e => !e.disabled && /^(redeem|redeem code|submit|continue|兑换|兌換|提交|继续)$/i.test((e.innerText || e.getAttribute('aria-label') || '').trim()));
+                if (!b) return false;
+                b.click();
+                return true;
+            })()""")
+            if not clicked:
+                for typ in ("keyDown", "keyUp"):
+                    self.page.send("Input.dispatchKeyEvent", {
+                        "type": typ, "key": "Enter", "code": "Enter",
+                        "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13,
+                        **({"text": "\r"} if typ == "keyDown" else {})})
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                time.sleep(0.6)
+                t = (self.page.js("document.body ? document.body.innerText : ''") or "")
+                low = t.lower()
+                if re.search(r"redemption was successful|successfully redeemed|congratulations", low):
+                    return {"outcome": "success", "reason": "redeemed", "via": "dom"}
+                if re.search(r"already redeemed", low):
+                    return {"outcome": "already_redeemed", "reason": "already_redeemed", "via": "dom"}
+                if re.search(r"used up", low):
+                    return {"outcome": "invalid", "reason": "used_up", "via": "dom"}
+                if re.search(r"turned off|revoked", low):
+                    return {"outcome": "invalid", "reason": "revoked", "via": "dom"}
+                if re.search(r"time to redeem .* has passed", low):
+                    return {"outcome": "window_expired", "reason": "window_expired", "via": "dom"}
+                if re.search(r"(?:invite(?:ation)? code|code).{0,48}(?:invalid|not valid|isn't valid|is not valid)|(?:invalid|not valid).{0,48}(?:invite(?:ation)? code)|couldn.t find (?:that |this )?(?:invite|code)|isn't a valid", low):
+                    return {"outcome": "invalid", "reason": "invalid", "via": "dom"}
+            return {"outcome": "error", "reason": "no_feedback", "via": "dom"}
+        except Exception as e:  # noqa: BLE001
+            return {"outcome": "error", "reason": type(e).__name__, "via": "dom"}
+
+    def redeem_invite_code(self, account: dict, code: str) -> dict:
+        """用该账号自己的代理与指纹，在 muse.ai 上兑换一个邀请码。不直接修改邀请码池。"""
+        aid = account.get("id")
+        norm = self._normalize_invite_code(code)
+        if not norm:
+            return {"account_id": aid, "code": None, "outcome": "invalid_format",
+                    "reason": "邀请码格式无效（应为 6~16 位字母或数字）"}
+        self._close_page()
+        self._ensure_local().invite_busy = True
+        try:
+            self.ensure_page(account.get("cookies") or {}, account.get("cookies_exp"),
+                             account_id=aid)
+            before = self._invite_fetch("/api/hatch/invite", "GET")
+            bdata = before.get("json") if isinstance(before.get("json"), dict) else {}
+            if before.get("status") == 200 and bdata.get("has_redeemed_invite_code") is True:
+                return {"account_id": aid, "code": norm, "outcome": "already_redeemed",
+                        "reason": "该账号已经兑换过邀请码"}
+            own = self._normalize_invite_code(bdata.get("code"))
+            if own and own == norm:
+                return {"account_id": aid, "code": norm, "outcome": "own_code",
+                        "reason": "不能兑换账号自己的邀请码"}
+            res = self._invite_fetch("/api/hatch/invite-code/redeem", "POST",
+                                     {"code": norm, "supportsRedemptionStatus": True})
+            result = self._classify_redeem_response(res.get("status"), res.get("json"))
+            result["via"] = "api"
+            result["http_status"] = res.get("status")
+            if result["outcome"] == "no_api":
+                result = self._redeem_invite_via_dom(norm)
+            if result["outcome"] == "success":
+                after = self._invite_fetch("/api/hatch/invite", "GET")
+                adata = after.get("json") if isinstance(after.get("json"), dict) else {}
+                if after.get("status") == 200:
+                    result["has_redeemed_invite_code"] = adata.get("has_redeemed_invite_code")
+            return {"account_id": aid, "code": norm, **result}
+        finally:
+            self._ensure_local().invite_busy = False
+            self._close_page()
+
+    @staticmethod
+    def auto_redeem_enabled() -> bool:
+        return (os.environ.get("MUSE2API_AUTO_REDEEM_INVITE", "0") or "").strip().lower() in (
+            "1", "true", "yes", "on")
+
+    def maybe_auto_redeem_invite(self, account_id: str | None) -> dict | None:
+        """页面出现邀请码兑换入口/门槛且开启自动兑换时，从池中取一个 unused 邀请码尝试一次。
+
+        每个账号进程内最多自动尝试一次；失败不影响原有页面流程。
+        """
+        if not account_id or not self.auto_redeem_enabled():
+            return None
+        local = self._ensure_local()
+        if getattr(local, "invite_busy", False) or self.page is None:
+            return None
+        lock = getattr(self, "_auto_redeem_lock", None)
+        if lock is None:
+            lock = self._auto_redeem_lock = threading.Lock()
+        tried = getattr(self, "_auto_redeem_tried", None)
+        if tried is None:
+            tried = self._auto_redeem_tried = set()
+        with lock:
+            if account_id in tried:
+                return None
+        try:
+            gate = json.loads(self.page.js(self._INVITE_GATE_JS) or "{}")
+        except Exception:  # noqa: BLE001
+            return None
+        if not gate.get("gate"):
+            return None
+        import invites
+        pool = invites.default_store(self.cfg)
+        claimed = None
+        try:
+            st = self._invite_fetch("/api/hatch/invite", "GET")
+            sdata = st.get("json") if isinstance(st.get("json"), dict) else {}
+            if st.get("status") == 200 and sdata.get("has_redeemed_invite_code") is True:
+                with lock:
+                    tried.add(account_id)
+                return {"outcome": "already_redeemed"}
+            own = self._normalize_invite_code(sdata.get("code"))
+            claimed = pool.claim_unused(account_id)
+            if not claimed:
+                log.info("检测到邀请码兑换入口，但邀请码池没有可用邀请码")
+                return {"outcome": "no_code"}
+            code = claimed["code"]
+            if own and own == code:
+                pool.release_claim(code)
+                claimed = None
+                with lock:
+                    tried.add(account_id)
+                return {"outcome": "own_code", "code": code}
+            with lock:
+                tried.add(account_id)
+            res = self._invite_fetch("/api/hatch/invite-code/redeem", "POST",
+                                     {"code": code, "supportsRedemptionStatus": True})
+            result = self._classify_redeem_response(res.get("status"), res.get("json"))
+            if result["outcome"] == "no_api":
+                result = self._redeem_invite_via_dom(code)
+            if result["outcome"] == "success":
+                pool.record_redemption(code, account_id)
+            elif result["outcome"] == "invalid":
+                pool.mark_invalid(code, result.get("reason"))
+            else:
+                pool.release_claim(code)
+            claimed = None
+            log.info("自动兑换邀请码结果：%s（%s）", result.get("outcome"), result.get("reason"))
+            result["code"] = code
+            return result
+        except Exception as e:  # noqa: BLE001
+            if claimed and claimed.get("code"):
+                try:
+                    pool.release_claim(claimed["code"])
+                except Exception:  # noqa: BLE001
+                    pass
+            log.warning("自动兑换邀请码失败（%s）", type(e).__name__)
+            return {"outcome": "error", "reason": type(e).__name__}

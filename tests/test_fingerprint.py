@@ -527,6 +527,302 @@ def _mp_create(path, account):
     fp.FingerprintStore(path).get_or_create(account, CHROME)
 
 
+class GeoTimezoneTests(unittest.TestCase):
+    """按代理出口 IP 对齐指纹时区：解析、缓存、失效、失败回退、开关、凭据不落盘。"""
+
+    PROXY = {"server": "http://proxy.example.test:2222", "username": "geo-user-xyz", "password": "geo-pass-SECRET"}
+    PROXY2 = {"server": "http://other.example.test:3333", "username": "geo-user-xyz", "password": "geo-pass-SECRET"}
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="muse-fp-geo-")
+        self.cfg = SimpleNamespace(data_dir=self.tmp, chromium=None)
+        self.path = os.path.join(self.tmp, fp.STORE_FILENAME)
+        self._env = {k: os.environ.get(k) for k in ("MUSE2API_FINGERPRINT_GEO_TZ", "MUSE2API_FINGERPRINT_GEO_TTL")}
+        for k in self._env:
+            os.environ.pop(k, None)
+        fp._GEO_FAIL_CACHE.clear()
+        self.base = fp.FingerprintStore(self.path).get_or_create("geo-acc", CHROME)
+
+    def tearDown(self):
+        for k, v in self._env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        fp._GEO_FAIL_CACHE.clear()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _stored(self):
+        return json.loads(Path(self.path).read_text())["profiles"]["geo-acc"]
+
+    def test_resolve_and_override_to_tokyo(self):
+        calls = []
+
+        def fake(url, proxy, timeout):
+            calls.append((url, proxy is self.PROXY))
+            return {"success": True, "ip": "203.0.113.9", "country_code": "JP",
+                    "timezone": {"id": "Asia/Tokyo", "abbr": "JST"}}
+        with patch.object(fp, "_geo_fetch_json", side_effect=fake):
+            p = fp.get_profile(self.cfg, "geo-acc", proxy=self.PROXY)
+        self.assertEqual(p["timezone"], "Asia/Tokyo")
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(calls[0][0].startswith("https://ipwho.is/"))
+        self.assertTrue(calls[0][1], "lookup must go through the account proxy")
+        st = self._stored()
+        self.assertEqual(st["timezone"], "Asia/Tokyo")
+        self.assertEqual(st["geo_timezone"], "Asia/Tokyo")
+        self.assertEqual(st["geo_country"], "JP")
+        self.assertEqual(st["geo_proxy_hash"], fp.proxy_geo_hash(self.PROXY))
+        self.assertIsInstance(st["geo_checked_at"], int)
+        # 其它指纹维度保持不变
+        for k in ("user_agent", "locale", "screen", "noise_seed", "webgl_renderer"):
+            self.assertEqual(st[k], self.base[k])
+
+    def test_fallback_endpoint_ip_api(self):
+        def fake(url, proxy, timeout):
+            if "ipwho" in url:
+                raise TimeoutError("slow")
+            return {"status": "success", "query": "203.0.113.9", "countryCode": "JP", "timezone": "Asia/Tokyo"}
+        with patch.object(fp, "_geo_fetch_json", side_effect=fake):
+            self.assertEqual(fp.resolve_proxy_timezone(self.PROXY), ("Asia/Tokyo", "JP"))
+
+    def test_cache_hit_makes_no_network_request(self):
+        with patch.object(fp, "_geo_fetch_json", return_value={"timezone": "Asia/Tokyo", "country_code": "JP"}) as m:
+            fp.get_profile(self.cfg, "geo-acc", proxy=self.PROXY)
+            self.assertEqual(m.call_count, 1)
+        with patch.object(fp, "_geo_fetch_json", side_effect=AssertionError("network")) as m:
+            for _ in range(3):
+                p = fp.get_profile(self.cfg, "geo-acc", proxy=self.PROXY)
+                self.assertEqual(p["timezone"], "Asia/Tokyo")
+            self.assertEqual(m.call_count, 0)
+        # 同一代理换了密码不影响缓存键（键只含 server+用户名）
+        with patch.object(fp, "_geo_fetch_json", side_effect=AssertionError("network")):
+            p = fp.get_profile(self.cfg, "geo-acc", proxy={**self.PROXY, "password": "rotated"})
+            self.assertEqual(p["timezone"], "Asia/Tokyo")
+
+    def test_cache_invalidated_when_proxy_changes(self):
+        with patch.object(fp, "_geo_fetch_json", return_value={"timezone": "Asia/Tokyo", "country_code": "JP"}):
+            fp.get_profile(self.cfg, "geo-acc", proxy=self.PROXY)
+        with patch.object(fp, "_geo_fetch_json", return_value={"timezone": "Europe/Berlin", "country_code": "DE"}) as m:
+            p = fp.get_profile(self.cfg, "geo-acc", proxy=self.PROXY2)
+            self.assertEqual(m.call_count, 1)
+        self.assertEqual(p["timezone"], "Europe/Berlin")
+        self.assertEqual(self._stored()["geo_proxy_hash"], fp.proxy_geo_hash(self.PROXY2))
+        # 同一 server 换用户名也视为代理变更
+        with patch.object(fp, "_geo_fetch_json", return_value={"timezone": "Asia/Tokyo", "country_code": "JP"}) as m:
+            p = fp.get_profile(self.cfg, "geo-acc", proxy={**self.PROXY2, "username": "another"})
+            self.assertEqual(m.call_count, 1)
+        self.assertEqual(p["timezone"], "Asia/Tokyo")
+
+    def test_cache_invalidated_when_ttl_expires(self):
+        with patch.object(fp, "_geo_fetch_json", return_value={"timezone": "Asia/Tokyo", "country_code": "JP"}):
+            fp.get_profile(self.cfg, "geo-acc", proxy=self.PROXY)
+        data = json.loads(Path(self.path).read_text())
+        data["profiles"]["geo-acc"]["geo_checked_at"] = int(time.time()) - 90000
+        Path(self.path).write_text(json.dumps(data))
+        with patch.object(fp, "_geo_fetch_json", return_value={"timezone": "Asia/Tokyo", "country_code": "JP"}) as m:
+            p = fp.get_profile(self.cfg, "geo-acc", proxy=self.PROXY)
+            self.assertEqual(m.call_count, 1)
+        self.assertEqual(p["timezone"], "Asia/Tokyo")
+        self.assertGreater(self._stored()["geo_checked_at"], time.time() - 60)
+        # 自定义 TTL
+        os.environ["MUSE2API_FINGERPRINT_GEO_TTL"] = "10"
+        data = json.loads(Path(self.path).read_text())
+        data["profiles"]["geo-acc"]["geo_checked_at"] = int(time.time()) - 20
+        Path(self.path).write_text(json.dumps(data))
+        with patch.object(fp, "_geo_fetch_json", return_value={"timezone": "Asia/Tokyo"}) as m:
+            fp.get_profile(self.cfg, "geo-acc", proxy=self.PROXY)
+            self.assertEqual(m.call_count, 1)
+
+    def test_failure_timeout_invalid_fall_back_without_raising(self):
+        original = self.base["timezone"]
+        cases = [
+            {"side_effect": TimeoutError("timeout")},
+            {"side_effect": OSError("proxy down")},
+            {"return_value": {"success": True, "timezone": "Mars/Olympus"}},
+            {"return_value": {"success": False}},
+            {"return_value": None},
+            {"return_value": {"timezone": 123}},
+        ]
+        for i, kw in enumerate(cases):
+            fp._GEO_FAIL_CACHE.clear()
+            with patch.object(fp, "_geo_fetch_json", **kw):
+                p = fp.get_profile(self.cfg, "geo-acc", proxy=self.PROXY)
+            self.assertEqual(p["timezone"], original, kw)
+            self.assertNotIn("geo_proxy_hash", self._stored())
+        # 失败退避：短时间内不重复查询
+        fp._GEO_FAIL_CACHE.clear()
+        with patch.object(fp, "_geo_fetch_json", side_effect=TimeoutError("t")) as m:
+            fp.get_profile(self.cfg, "geo-acc", proxy=self.PROXY)
+            n = m.call_count
+            fp.get_profile(self.cfg, "geo-acc", proxy=self.PROXY)
+            self.assertEqual(m.call_count, n)
+
+    def test_refresh_failure_keeps_last_geo_timezone(self):
+        with patch.object(fp, "_geo_fetch_json", return_value={"timezone": "Asia/Tokyo"}):
+            fp.get_profile(self.cfg, "geo-acc", proxy=self.PROXY)
+        data = json.loads(Path(self.path).read_text())
+        data["profiles"]["geo-acc"]["geo_checked_at"] = int(time.time()) - 90000
+        Path(self.path).write_text(json.dumps(data))
+        with patch.object(fp, "_geo_fetch_json", side_effect=TimeoutError("t")):
+            p = fp.get_profile(self.cfg, "geo-acc", proxy=self.PROXY)
+        self.assertEqual(p["timezone"], "Asia/Tokyo")
+
+    def test_toggle_disables_lookup_and_no_proxy_skips(self):
+        os.environ["MUSE2API_FINGERPRINT_GEO_TZ"] = "0"
+        with patch.object(fp, "_geo_fetch_json", side_effect=AssertionError("network")) as m:
+            p = fp.get_profile(self.cfg, "geo-acc", proxy=self.PROXY)
+            self.assertEqual(m.call_count, 0)
+        self.assertEqual(p["timezone"], self.base["timezone"])
+        os.environ["MUSE2API_FINGERPRINT_GEO_TZ"] = "1"
+        with patch.object(fp, "_geo_fetch_json", side_effect=AssertionError("network")) as m:
+            p = fp.get_profile(self.cfg, "geo-acc", proxy=None)
+            p2 = fp.get_profile(self.cfg, "geo-acc")
+            self.assertEqual(m.call_count, 0)
+        self.assertEqual(p["timezone"], self.base["timezone"])
+        self.assertEqual(p2, p)
+
+    def test_no_proxy_credentials_written_to_store(self):
+        with patch.object(fp, "_geo_fetch_json", return_value={"timezone": "Asia/Tokyo", "country_code": "JP",
+                                                                "ip": "203.0.113.9"}):
+            fp.get_profile(self.cfg, "geo-acc", proxy=self.PROXY)
+        raw = Path(self.path).read_text()
+        for secret in ("geo-pass-SECRET", "geo-user-xyz", "proxy.example.test", "2222", "203.0.113.9"):
+            self.assertNotIn(secret, raw)
+        self.assertEqual(oct(os.stat(self.path).st_mode & 0o777), "0o600")
+
+    def test_proxy_hash_normalizes_and_ignores_password(self):
+        h = fp.proxy_geo_hash(self.PROXY)
+        self.assertEqual(h, fp.proxy_geo_hash({**self.PROXY, "server": "http://PROXY.example.test:2222/"}))
+        self.assertEqual(h, fp.proxy_geo_hash({"server": "http://geo-user-xyz:whatever@proxy.example.test:2222"}))
+        self.assertNotEqual(h, fp.proxy_geo_hash(self.PROXY2))
+        self.assertIsNone(fp.proxy_geo_hash(None))
+        self.assertIsNone(fp.proxy_geo_hash({"server": "ftp://x:1"}))
+
+    def test_engine_passes_proxy_to_profile(self):
+        sys.path.insert(0, str(ROOT))
+        from engine import MuseEngine
+        eng = MuseEngine.__new__(MuseEngine)
+        eng.cfg = SimpleNamespace(data_dir=self.tmp, chromium=None)
+        seen = {}
+
+        class Page:
+            def send(self, method, params=None):
+                seen[method] = params
+                return {}
+        with patch.object(fp, "_geo_fetch_json", return_value={"timezone": "Asia/Tokyo", "country_code": "JP"}):
+            prof = eng._apply_account_fingerprint(Page(), "geo-acc", proxy=self.PROXY)
+        self.assertEqual(prof["timezone"], "Asia/Tokyo")
+        self.assertEqual(seen["Emulation.setTimezoneOverride"], {"timezoneId": "Asia/Tokyo"})
+
+    def test_timezone_verification_retries_on_mismatch(self):
+        prof = dict(self.base, timezone="Asia/Tokyo")
+        state = {"tz": "Asia/Riyadh", "sets": 0}
+
+        class Page:
+            def send(self, method, params=None):
+                if method == "Emulation.setTimezoneOverride":
+                    state["sets"] += 1
+                    if state["sets"] >= 2:
+                        state["tz"] = params["timezoneId"]
+                return {}
+
+            def js(self, expr):
+                return state["tz"]
+        failed = fp.apply_to_page(Page(), prof)
+        self.assertEqual(failed, [])
+        self.assertEqual(state["tz"], "Asia/Tokyo")
+        self.assertEqual(state["sets"], 2)
+
+        class Stuck(Page):
+            def send(self, method, params=None):
+                return {}
+        state["tz"] = "Asia/Riyadh"
+        failed = fp.apply_to_page(Stuck(), prof)
+        self.assertIn("Emulation.setTimezoneOverride.verify", failed)
+
+    def test_concurrent_geo_lookup_is_coalesced(self):
+        calls = []
+        started = __import__("threading").Event()
+        release = __import__("threading").Event()
+
+        def fake(url, proxy, timeout):
+            calls.append(url)
+            started.set()
+            release.wait(2)
+            return {"success": True, "timezone": "Asia/Tokyo", "country_code": "JP"}
+
+        results = []
+
+        def worker():
+            results.append(fp.get_profile(self.cfg, "geo-acc", proxy=self.PROXY)["timezone"])
+
+        with patch.object(fp, "_geo_fetch_json", side_effect=fake):
+            threads = [__import__("threading").Thread(target=worker) for _ in range(4)]
+            for t in threads:
+                t.start()
+            self.assertTrue(started.wait(2))
+            release.set()
+            for t in threads:
+                t.join(3)
+        self.assertEqual(results, ["Asia/Tokyo"] * 4)
+        self.assertEqual(len(calls), 1)
+
+    def test_geo_fetch_rejects_redirects_and_oversize(self):
+        class Resp:
+            def __init__(self, status, chunks):
+                self.status_code = status
+                self._chunks = chunks
+            def iter_content(self, n):
+                for c in self._chunks:
+                    yield c
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        seen = {}
+
+        def fake_get(url, timeout=None, stream=None, allow_redirects=None, headers=None, **kw):
+            seen["allow_redirects"] = allow_redirects
+            seen["timeout"] = timeout
+            seen["url"] = url
+            if "redirect" in url:
+                return Resp(302, [b"{}"])
+            return Resp(200, [b"x" * (fp.GEO_MAX_BYTES + 10)])
+
+        class Ctx:
+            def __enter__(self):
+                return {}
+            def __exit__(self, *a):
+                return False
+
+        with patch("requests.get", side_effect=fake_get), \
+                patch("proxy.request_proxy_context", return_value=Ctx()):
+            self.assertIsNone(fp._geo_fetch_json("https://ipwho.is/redirect", self.PROXY, 1))
+            self.assertIs(seen["allow_redirects"], False)
+            self.assertIsNone(fp._geo_fetch_json("https://ipwho.is/", self.PROXY, 1))
+
+    def test_malformed_geo_json_falls_back(self):
+        original = self.base["timezone"]
+        with patch.object(fp, "_geo_fetch_json", side_effect=ValueError("bad json")):
+            p = fp.get_profile(self.cfg, "geo-acc", proxy=self.PROXY)
+        self.assertEqual(p["timezone"], original)
+
+    def test_socks_proxy_hash_and_fail_open(self):
+        proxy = {"server": "socks5://127.0.0.1:1080", "username": "u", "password": "p"}
+        self.assertTrue(fp.proxy_geo_hash(proxy))
+        with patch.object(fp, "_geo_fetch_json", side_effect=OSError("socks down")):
+            p = fp.get_profile(self.cfg, "geo-acc", proxy=proxy)
+        self.assertEqual(p["timezone"], self.base["timezone"])
+        raw = Path(self.path).read_text()
+        self.assertNotIn("socks5://", raw)
+        self.assertNotIn("password", raw)
+
+
+import time  # noqa: E402
+
+
 def _browser_check():
     """真实 headless Chrome 验证：两个账号指纹不同、同账号稳定、自动化特征被隐藏。"""
     sys.path.insert(0, str(ROOT))

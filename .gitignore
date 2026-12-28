@@ -66,3 +66,6 @@ Thumbs.db
 
 # Independent generation queue settings
 data/generation-queue.json
+data/invites.json
+data/invites.json.lock
+data/invites.json.corrupt.*

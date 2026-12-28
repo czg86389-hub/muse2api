@@ -397,6 +397,215 @@ def applied_screen(profile: dict) -> dict:
     return screen
 
 
+# ---------------------------------------------------------------- 代理出口时区对齐
+# 指纹档案的时区原本只由账号 ID 从候选集合中确定性抽取，与代理出口 IP 所在地无关，
+# 因此可能出现“出口在东京、浏览器时区却是 Asia/Riyadh”的不一致。
+# 这里通过账号自己的代理查询极小的 GeoIP JSON（约几百字节），把档案时区对齐到出口 IP，
+# 结果按代理哈希缓存在档案里（默认 24 小时），不会保存任何代理地址、用户名或密码。
+GEO_TIMEOUT = 3.0
+GEO_CONNECT_TIMEOUT = 2.0
+GEO_MAX_BYTES = 4096
+GEO_NEGATIVE_TTL = 600  # 查询失败后的内存退避，避免每次开页都重复消耗代理流量与等待
+GEO_FAIL_CACHE_MAX = 1024
+_GEO_ENDPOINTS = (
+    ("https://ipwho.is/?fields=success,ip,country_code,timezone", "ipwho"),
+    ("https://ipapi.co/json/", "ipapi"),
+)
+_GEO_FAIL_CACHE: dict[str, float] = {}
+_GEO_FAIL_LOCK = threading.Lock()
+_GEO_INFLIGHT: dict[str, threading.Event] = {}
+_GEO_INFLIGHT_LOCK = threading.Lock()
+_TZ_RE = re.compile(r"^(?:UTC|GMT|[A-Za-z]+(?:/[A-Za-z0-9_+\-]+){1,2})$")
+
+
+def geo_timezone_enabled() -> bool:
+    """MUSE2API_FINGERPRINT_GEO_TZ=0/false/off/no 关闭按代理出口对齐时区；默认开启。"""
+    return os.environ.get("MUSE2API_FINGERPRINT_GEO_TZ", "1").strip().lower() not in _FALSE
+
+
+def geo_timezone_ttl() -> float:
+    try:
+        return max(0.0, float(os.environ.get("MUSE2API_FINGERPRINT_GEO_TTL", "86400")))
+    except (TypeError, ValueError):
+        return 86400.0
+
+
+def valid_iana_timezone(value) -> str | None:
+    """返回合法的 IANA 时区名（如 Asia/Tokyo），否则 None。ipwho.is 的 timezone 可能是对象。"""
+    if isinstance(value, dict):
+        value = value.get("id")
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    if not value or len(value) > 64 or not _TZ_RE.match(value):
+        return None
+    try:
+        from zoneinfo import ZoneInfo
+        ZoneInfo(value)
+    except ImportError:  # pragma: no cover
+        pass
+    except Exception:  # noqa: BLE001 - ZoneInfoNotFoundError / ValueError
+        return None
+    return value
+
+
+def proxy_geo_hash(proxy) -> str | None:
+    """sha256(规范化代理 server + 用户名)。只保存哈希，绝不保存代理地址或凭据。"""
+    try:
+        if isinstance(proxy, str):
+            proxy = {"server": proxy}
+        if not isinstance(proxy, dict) or not isinstance(proxy.get("server"), str) or not proxy["server"].strip():
+            return None
+        from proxy import normalize_server, split_proxy_url
+        norm = split_proxy_url({"server": proxy["server"], "username": proxy.get("username", "")})
+        server = normalize_server(norm["server"])
+        user = norm.get("username") or proxy.get("username") or ""
+        return hashlib.sha256(f"{server}\n{user}".encode("utf-8")).hexdigest()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _geo_fetch_json(url: str, proxy, timeout: float):
+    import requests
+    from proxy import request_proxy_context
+    read_timeout = max(0.5, float(timeout))
+    with request_proxy_context(proxy) as kw:
+        with requests.get(url, timeout=(GEO_CONNECT_TIMEOUT, read_timeout), stream=True,
+                          allow_redirects=False,
+                          headers={"Accept": "application/json", "User-Agent": "muse2api-geo/1"},
+                          **kw) as resp:
+            if resp.status_code != 200:
+                return None
+            buf = bytearray()
+            for chunk in resp.iter_content(1024):
+                if not chunk:
+                    continue
+                buf.extend(chunk)
+                if len(buf) > GEO_MAX_BYTES:
+                    return None
+    if not buf:
+        return None
+    data = json.loads(bytes(buf).decode("utf-8", "replace"))
+    return data if isinstance(data, dict) else None
+
+
+def resolve_proxy_timezone(proxy, timeout: float = GEO_TIMEOUT) -> tuple[str, str | None] | None:
+    """经账号代理查询出口 IP 的时区，返回 (timezone, country_code)；任何失败返回 None，不抛异常。"""
+    if not proxy:
+        return None
+    for url, kind in _GEO_ENDPOINTS:
+        try:
+            data = _geo_fetch_json(url, proxy, timeout)
+        except Exception as e:  # noqa: BLE001
+            log.debug("代理出口时区查询失败（%s）", type(e).__name__)
+            continue
+        if not data:
+            continue
+        if kind == "ipwho":
+            if data.get("success") is False:
+                continue
+            tz = valid_iana_timezone(data.get("timezone"))
+            country = data.get("country_code")
+        else:
+            if data.get("error") is True or data.get("status") == "fail":
+                continue
+            tz = valid_iana_timezone(data.get("timezone"))
+            country = data.get("country_code") or data.get("countryCode") or data.get("country")
+        if tz:
+            country = country.strip().upper()[:2] if isinstance(country, str) and country.strip() else None
+            return tz, country
+    return None
+
+
+def _cached_geo(profile: dict, proxy_hash: str, now: float) -> str | None:
+    if profile.get("geo_proxy_hash") != proxy_hash:
+        return None
+    tz = valid_iana_timezone(profile.get("geo_timezone"))
+    checked = profile.get("geo_checked_at")
+    if not tz or not isinstance(checked, (int, float)) or isinstance(checked, bool):
+        return None
+    if now - checked >= geo_timezone_ttl() or checked > now + 300:
+        return None
+    return tz
+
+
+def align_profile_timezone(cfg, account_id: str | None, profile: dict, proxy) -> dict:
+    """若账号配置了代理，则把档案时区对齐到代理出口 IP 的时区；失败时保持原时区。"""
+    try:
+        if not proxy or not geo_timezone_enabled() or not _valid(profile):
+            return profile
+        proxy_hash = proxy_geo_hash(proxy)
+        if not proxy_hash:
+            return profile
+        now = time.time()
+        tz = _cached_geo(profile, proxy_hash, now)
+        if tz is None:
+            with _GEO_FAIL_LOCK:
+                failed_at = _GEO_FAIL_CACHE.get(proxy_hash)
+            if failed_at is not None and now - failed_at < GEO_NEGATIVE_TTL:
+                return profile
+            resolved = _resolve_proxy_timezone_once(proxy_hash, proxy)
+            if not resolved:
+                with _GEO_FAIL_LOCK:
+                    if len(_GEO_FAIL_CACHE) >= GEO_FAIL_CACHE_MAX:
+                        oldest = min(_GEO_FAIL_CACHE, key=_GEO_FAIL_CACHE.get)
+                        _GEO_FAIL_CACHE.pop(oldest, None)
+                    _GEO_FAIL_CACHE[proxy_hash] = now
+                log.info("账号 %s 代理出口时区查询失败，沿用档案时区 %s",
+                         account_id or FALLBACK_ACCOUNT_KEY, profile.get("timezone"))
+                return profile
+            tz, country = resolved
+            tz = valid_iana_timezone(tz)
+            if not tz:
+                return profile
+            with _GEO_FAIL_LOCK:
+                _GEO_FAIL_CACHE.pop(proxy_hash, None)
+            fields = {"geo_proxy_hash": proxy_hash, "geo_timezone": tz,
+                      "geo_country": country, "geo_checked_at": int(now)}
+            try:
+                stored = FingerprintStore(store_path_for(cfg)).update_geo(account_id, proxy_hash, fields, tz)
+                if stored is not None:
+                    return stored
+            except Exception as e:  # noqa: BLE001
+                log.warning("保存代理出口时区失败（%s），本次仅在内存中对齐", type(e).__name__)
+            profile = dict(profile)
+            profile.update(fields)
+        if profile.get("timezone") != tz:
+            profile = dict(profile)
+            profile["timezone"] = tz
+        return profile
+    except Exception as e:  # noqa: BLE001
+        log.warning("按代理出口对齐时区失败（%s），沿用档案时区", type(e).__name__)
+        return profile
+
+
+def _resolve_proxy_timezone_once(proxy_hash: str, proxy) -> tuple[str, str | None] | None:
+    """同一代理哈希的并发查询合并为一次，避免重复消耗按流量计费的代理带宽。"""
+    waiter = None
+    owner = False
+    with _GEO_INFLIGHT_LOCK:
+        existing = _GEO_INFLIGHT.get(proxy_hash)
+        if existing is None:
+            existing = threading.Event()
+            existing.result = None  # type: ignore[attr-defined]
+            _GEO_INFLIGHT[proxy_hash] = existing
+            owner = True
+        else:
+            waiter = existing
+    if not owner:
+        waiter.wait(timeout=GEO_TIMEOUT * 2 + GEO_CONNECT_TIMEOUT + 1.0)
+        return getattr(waiter, "result", None)
+    result = None
+    try:
+        result = resolve_proxy_timezone(proxy)
+        return result
+    finally:
+        existing.result = result  # type: ignore[attr-defined]
+        with _GEO_INFLIGHT_LOCK:
+            _GEO_INFLIGHT.pop(proxy_hash, None)
+        existing.set()
+
+
 # ---------------------------------------------------------------- 持久化
 class FingerprintStore:
     """``<data_dir>/fingerprints.json``：{"version": 1, "profiles": {account_id: profile}}。"""
@@ -560,6 +769,33 @@ class FingerprintStore:
             finally:
                 self._release_file_lock(fd)
 
+    def update_geo(self, account_id: str | None, proxy_hash: str, fields: dict, tz: str) -> dict | None:
+        """在文件锁内写入代理出口时区缓存并把档案时区改为 tz；返回更新后的档案。"""
+        key = str(account_id) if account_id else FALLBACK_ACCOUNT_KEY
+        with self._lock:
+            fd = None
+            try:
+                fd = self._acquire_file_lock()
+                data = self._read()
+                existing = data["profiles"].get(key)
+                if not _valid(existing):
+                    return None
+                existing.update({k: fields.get(k) for k in
+                                 ("geo_proxy_hash", "geo_timezone", "geo_country", "geo_checked_at")})
+                existing["geo_proxy_hash"] = proxy_hash
+                safe_tz = valid_iana_timezone(tz)
+                if not safe_tz:
+                    return copy.deepcopy(existing)
+                existing["timezone"] = safe_tz
+                existing["geo_timezone"] = safe_tz
+                try:
+                    self._write(data)
+                except OSError as e:
+                    log.warning("保存指纹文件失败（%s），本次仅在内存中对齐时区", type(e).__name__)
+                return copy.deepcopy(existing)
+            finally:
+                self._release_file_lock(fd)
+
     def remove(self, account_id: str) -> bool:
         with self._lock:
             fd = None
@@ -580,9 +816,12 @@ def store_path_for(cfg) -> str | None:
     return os.path.join(data_dir, STORE_FILENAME) if data_dir else None
 
 
-def get_profile(cfg, account_id: str | None) -> dict:
+def get_profile(cfg, account_id: str | None, proxy=None) -> dict:
     chrome_version = detect_chrome_version(getattr(cfg, "chromium", None))
-    return FingerprintStore(store_path_for(cfg)).get_or_create(account_id, chrome_version)
+    profile = FingerprintStore(store_path_for(cfg)).get_or_create(account_id, chrome_version)
+    if proxy:
+        profile = align_profile_timezone(cfg, account_id, profile, proxy)
+    return profile
 
 
 # ---------------------------------------------------------------- 启动参数
@@ -700,7 +939,31 @@ def apply_to_page(page, profile: dict) -> list[str]:
             failed.append(method)
             log.warning("应用指纹覆盖 %s 失败（%s），继续加载页面",
                         method, type(last_error).__name__ if last_error else "Error")
+    if "Emulation.setTimezoneOverride" not in failed:
+        _verify_timezone(page, profile, failed)
     return failed
+
+
+def _verify_timezone(page, profile: dict, failed: list[str]) -> None:
+    """回读页面实际时区，确认覆盖生效；不一致时重试一次。页面不支持回读时静默跳过。"""
+    js = getattr(page, "js", None)
+    if not callable(js):
+        return
+    expr = "Intl.DateTimeFormat().resolvedOptions().timeZone"
+    try:
+        actual = js(expr)
+    except Exception:  # noqa: BLE001
+        return
+    if not isinstance(actual, str) or actual == profile["timezone"]:
+        return
+    try:
+        page.send("Emulation.setTimezoneOverride", {"timezoneId": profile["timezone"]})
+        actual = js(expr)
+    except Exception:  # noqa: BLE001
+        actual = None
+    if actual != profile["timezone"]:
+        failed.append("Emulation.setTimezoneOverride.verify")
+        log.warning("页面时区覆盖未生效：期望 %s，实际 %s", profile["timezone"], actual)
 
 
 # ---------------------------------------------------------------- 注入脚本
