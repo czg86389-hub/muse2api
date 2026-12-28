@@ -52,7 +52,8 @@ from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse,
 from pydantic import model_validator, BaseModel, Field, SecretStr, field_validator
 
 from config import API_KEY_FROM_ENV, CFG
-from engine import (ESSENTIAL_COOKIES, MAX_REFERENCE_IMAGE_BYTES,
+import invites
+from engine import (traffic_saver_enabled, ESSENTIAL_COOKIES, MAX_REFERENCE_IMAGE_BYTES,
                     MAX_REFERENCE_IMAGES, MAX_REFERENCE_TOTAL_BYTES,
                     REFERENCE_MIME_EXT, MuseAttachmentRejectedError, MuseAuthError,
                     MuseEngine, MuseGenerationError,
@@ -68,7 +69,7 @@ from store import (
     needs_one_tap_renewal,
 )
 from generation_timing import QueuePolicy, QueueSettings, TaskTiming
-from proxy import normalize_server, request_proxy_context, split_proxy_url
+from proxy import aggregate_traffic_stats, normalize_server, proxy_block_bg_enabled, request_proxy_context, split_proxy_url
 from thumbnails import (VIDEO_FORMATS, ThumbnailUnavailable, clear_thumbnail,
                         source_version, video_thumbnail)
 
@@ -3263,6 +3264,212 @@ def _admin_html() -> str:
                 "<h2>muse2api</h2><p>管理页面文件 admin.html 缺失。</p>"
                 "<p>接口可用：<code>/v1/images/generations</code>、"
                 "<code>/v1/videos</code></p></body>")
+
+
+
+# ------------------------- 管理：邀请码池 -------------------------
+def _invite_pool():
+    return invites.default_store(CFG)
+
+
+def _invite_accounts_public() -> list[dict]:
+    return [{"id": a.get("id"), "label": a.get("label"), "enabled": a.get("enabled", True)}
+            for a in store.list_accounts()]
+
+
+def _safe_admin_error(exc: Exception) -> str:
+    msg = f"{type(exc).__name__}: {str(exc)[:160]}"
+    return re.sub(r"((?:https?|socks5h?)://)([^/\s]+)@", r"\1***@", msg, flags=re.I)
+
+
+def _apply_redeem_result(pool, result: dict) -> None:
+    code = result.get("code")
+    if not code:
+        return
+    outcome = result.get("outcome")
+    if outcome == "success":
+        pool.record_redemption(code, result.get("account_id"))
+    elif outcome == "invalid" and pool.get(code):
+        pool.mark_invalid(code, f"muse: {result.get('reason')}")
+    else:
+        pool.release_claim(code)
+
+
+@app.get("/admin/traffic")
+def admin_traffic(_=Depends(auth)):
+    """Proxy traffic relayed for all account browser sessions since startup, by target hostname only."""
+    stats = aggregate_traffic_stats()
+    stats["block_assets"] = traffic_saver_enabled()
+    stats["proxy_block_bg"] = proxy_block_bg_enabled()
+    return stats
+
+
+@app.get("/admin/invites")
+def admin_invites(status: str | None = None, _=Depends(auth)):
+    if status and status not in invites.STATUSES:
+        raise HTTPException(400, "status 只能是 unused / used / invalid")
+    pool = _invite_pool()
+    return {"invites": pool.list_invites(status), "stats": pool.stats(),
+            "accounts": _invite_accounts_public(),
+            "auto_redeem": engine.auto_redeem_enabled()}
+
+
+@app.post("/admin/invites/import")
+def admin_invites_import(payload: dict = Body(default={}), _=Depends(auth)):
+    codes = payload.get("codes")
+    text = payload.get("text")
+    items: list = []
+    if isinstance(codes, str):
+        items.append(codes)
+    elif isinstance(codes, list):
+        items.extend(c for c in codes if isinstance(c, str))
+    if isinstance(text, str):
+        if len(text) > invites.MAX_EXTRACT_CHARS:
+            raise HTTPException(400, "邀请码文本过长")
+        items.append(text)
+    if isinstance(codes, list) and len(codes) > invites.MAX_IMPORT_CODES:
+        raise HTTPException(400, "一次最多导入 500 个邀请码")
+    if not items:
+        raise HTTPException(400, "请提供邀请码文本（text）或列表（codes）")
+    recognized = invites.extract_codes(items)
+    if not recognized:
+        raise HTTPException(400, "未识别到邀请码（6~16 位字母或数字）")
+    res = _invite_pool().import_codes(recognized, source="manual")
+    return {"ok": True, **res, "stats": _invite_pool().stats()}
+
+
+@app.post("/admin/invites/scan")
+async def admin_invites_scan(payload: dict = Body(default={}), _=Depends(auth)):
+    """从账号的 muse.ai 邀请信息中抓取邀请码并入池（只读，不会兑换）。"""
+    aid = (payload.get("account_id") or "").strip() if isinstance(payload.get("account_id"), str) else ""
+    if aid:
+        if not store.get_account(aid):
+            raise HTTPException(404, "账号不存在")
+        targets = [aid]
+    else:
+        targets = [a["id"] for a in store.list_accounts() if a.get("enabled", True)]
+    if not targets:
+        raise HTTPException(400, "没有可扫描的启用账号")
+
+    def _scan():
+        pool = _invite_pool()
+        results = []
+        for target in targets:
+            try:
+                with GEN_LOCK, _account_operation(target) as acc:
+                    if not acc.get("cookies"):
+                        results.append({"account_id": target, "ok": False, "error": "该账号没有 cookie"})
+                        continue
+                    engine.start()
+                    found = engine.scan_account_invites(acc)
+                    try:
+                        _sync_cookies(target)
+                    except Exception:  # noqa: BLE001
+                        pass
+            except HTTPException as exc:
+                results.append({"account_id": target, "ok": False, "error": str(exc.detail)})
+                continue
+            except Exception as exc:  # noqa: BLE001
+                results.append({"account_id": target, "ok": False,
+                                "error": _safe_admin_error(exc)})
+                continue
+            records = found.get("invites") or []
+            added, dups = [], []
+            for rec in records:
+                r = pool.import_codes([rec["code"]], source="scan",
+                                      source_account_id=target,
+                                      statuses={rec["code"]: rec.get("status") or "unused"},
+                                      notes={rec["code"]: rec.get("note") or ""},
+                                      usage={rec["code"]: {
+                                          "max_uses": rec.get("max_uses"),
+                                          "uses_remaining": rec.get("uses_remaining"),
+                                          "use_count": rec.get("use_count"),
+                                      }})
+                added += r["added"]
+                dups += r["duplicates"]
+            results.append({"account_id": target, "ok": not found.get("error"),
+                            "found": [r["code"] for r in records],
+                            "added": added, "duplicates": dups,
+                            "via": found.get("via"),
+                            "invite_state": found.get("invite_state"),
+                            "has_redeemed_invite_code": found.get("has_redeemed_invite_code"),
+                            "uses_remaining": found.get("uses_remaining"),
+                            "error": found.get("error")})
+        return results
+
+    results = await asyncio.to_thread(_scan)
+    pool = _invite_pool()
+    return {"ok": all(r.get("ok") for r in results), "results": results,
+            "invites": pool.list_invites(), "stats": pool.stats()}
+
+
+@app.post("/admin/invites/redeem")
+async def admin_invites_redeem(payload: dict = Body(default={}), _=Depends(auth)):
+    """为指定账号兑换邀请码；未指定 code 时自动取池中最早的 unused 邀请码。"""
+    aid = payload.get("account_id")
+    if not isinstance(aid, str) or not aid.strip():
+        raise HTTPException(400, "请提供 account_id")
+    aid = aid.strip()
+    if not store.get_account(aid):
+        raise HTTPException(404, "账号不存在")
+    pool = _invite_pool()
+    raw_code = payload.get("code")
+    auto_picked = False
+    claimed = False
+    if isinstance(raw_code, str) and raw_code.strip():
+        code = invites.normalize_code(raw_code)
+        if not code:
+            raise HTTPException(400, "邀请码格式无效（应为 6~16 位字母或数字）")
+    else:
+        picked = pool.claim_unused(aid)
+        if not picked:
+            raise HTTPException(400, "邀请码池中没有可用（unused）的邀请码")
+        code = picked["code"]
+        auto_picked = True
+        claimed = True
+    if not pool.get(code):
+        pool.import_codes([code], source="manual")
+    if not claimed:
+        held = pool.claim_code(code, aid)
+        if held is None:
+            raise HTTPException(409, "该邀请码正在被其他兑换占用，请稍后再试")
+        claimed = True
+
+    def _redeem():
+        with GEN_LOCK, _account_operation(aid) as acc:
+            if not acc.get("cookies"):
+                raise HTTPException(400, "该账号没有 cookie")
+            engine.start()
+            result = engine.redeem_invite_code(acc, code)
+            try:
+                _sync_cookies(aid)
+            except Exception:  # noqa: BLE001
+                pass
+            return result
+
+    try:
+        result = await asyncio.to_thread(_redeem)
+    except HTTPException:
+        if claimed:
+            pool.release_claim(code)
+        raise
+    except Exception as exc:  # noqa: BLE001
+        if claimed:
+            pool.release_claim(code)
+        return JSONResponse({"ok": False, "account_id": aid, "code": code,
+                             "outcome": "error",
+                             "error": _safe_admin_error(exc)},
+                            status_code=502)
+    _apply_redeem_result(pool, result)
+    return {"ok": result.get("outcome") == "success", "auto_picked": auto_picked,
+            **result, "record": pool.get(code), "stats": pool.stats()}
+
+
+@app.delete("/admin/invites/{code}")
+def admin_invites_delete(code: str, _=Depends(auth)):
+    if not _invite_pool().delete_code(code):
+        raise HTTPException(404, "邀请码不存在")
+    return {"ok": True, "stats": _invite_pool().stats()}
 
 
 @app.get("/", response_class=HTMLResponse)
