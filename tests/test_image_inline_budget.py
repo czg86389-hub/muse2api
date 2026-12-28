@@ -72,7 +72,7 @@ with tempfile.TemporaryDirectory() as home:
 
     # 3. Fast-fail on composer alert (no 60s wait)
     engine._clear_attachments = lambda: None
-    engine._set_input_files = lambda paths: None
+    engine._set_input_files = lambda paths, deadline, stop_event: None
     clock = [0.0]
 
     def fake_monotonic():
