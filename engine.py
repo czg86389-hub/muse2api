@@ -242,6 +242,74 @@ def _webm_duration(data: bytes) -> float | None:
 ESSENTIAL_COOKIES = ("hatch_sess",)
 
 
+# ---------------- 代理省流：CDP 资源拦截 ----------------
+# 只拦截网页字体、第三方统计/埋点，以及 fbcdn 上的引导/礼包/宣传视频。
+# 绝不拦截 muse.ai 核心 JS/CSS/API、生成结果（blob:、muse.ai 媒体/网关、非 fbcdn 用户媒体）
+# 以及 Cloudflare / Turnstile / 各类验证码资源。
+TRAFFIC_SAVER_FONT_PATTERNS = (
+    "*.woff", "*.woff2", "*.ttf", "*.otf", "*.eot",
+    "*.woff?*", "*.woff2?*", "*.ttf?*", "*.otf?*", "*.eot?*",
+)
+TRAFFIC_SAVER_ANALYTICS_PATTERNS = (
+    "*google-analytics.com*", "*googletagmanager.com*", "*sentry.io*", "*segment.io*",
+    "*segment.com*", "*posthog.com*", "*datadoghq.com*", "*amplitude.com*", "*mixpanel.com*",
+    "*hotjar.com*", "*intercom.io*", "*clarity.ms*", "*doubleclick.net*", "*connect.facebook.net*",
+)
+TRAFFIC_SAVER_PROMO_VIDEO_PATTERNS = (
+    "*fbcdn.net/*.mp4*", "*fbcdn.net/*.webm*",
+)
+_TRAFFIC_SAVER_OFF = ("0", "false", "off", "no", "disabled")
+# 防止通过 MUSE2API_BLOCK_EXTRA_URLS 误伤核心业务或验证码：命中这些片段的额外规则一律忽略。
+_TRAFFIC_SAVER_PROTECTED = (
+    "muse.ai", "blob:", "captcha", "turnstile", "cloudflare", "hcaptcha", "recaptcha",
+    "arkoselabs", "funcaptcha", "gstatic.com",
+)
+
+
+def traffic_saver_enabled() -> bool:
+    return os.environ.get("MUSE2API_BLOCK_ASSETS", "1").strip().lower() not in _TRAFFIC_SAVER_OFF
+
+
+def _extra_block_patterns() -> list[str]:
+    out: list[str] = []
+    for raw in os.environ.get("MUSE2API_BLOCK_EXTRA_URLS", "").split(","):
+        pat = raw.strip()
+        if not pat or len(pat) > 512 or any(ord(c) < 32 for c in pat):
+            continue
+        low = pat.lower()
+        if any(tok in low for tok in _TRAFFIC_SAVER_PROTECTED) or set(pat) <= {"*"}:
+            log.warning("MUSE2API_BLOCK_EXTRA_URLS 中有规则可能拦截 muse.ai 核心资源或验证码，已忽略")
+            continue
+        if pat not in out:
+            out.append(pat)
+    return out
+
+
+def traffic_saver_patterns(mode: str = "normal") -> list[str]:
+    """Blocked URL patterns for Network.setBlockedURLs (mode reserved for future tuning)."""
+    patterns = [*TRAFFIC_SAVER_FONT_PATTERNS, *TRAFFIC_SAVER_ANALYTICS_PATTERNS,
+                *TRAFFIC_SAVER_PROMO_VIDEO_PATTERNS, *_extra_block_patterns()]
+    seen, out = set(), []
+    for pat in patterns:
+        if pat not in seen:
+            seen.add(pat)
+            out.append(pat)
+    return out
+
+
+def _apply_traffic_saver(page, mode: str = "normal") -> bool:
+    """Install URL blocking on a page session before navigation; fail-open."""
+    if not traffic_saver_enabled():
+        return False
+    try:
+        page.send("Network.setBlockedURLs", {"urls": traffic_saver_patterns(mode)})
+        return True
+    except Exception as e:
+        log.debug("省流资源拦截未生效（忽略）: %s", type(e).__name__)
+        return False
+
+
+
 class MuseAuthError(RuntimeError):
     pass
 
@@ -680,6 +748,7 @@ class MuseEngine:
             ws_url = f"ws://127.0.0.1:{self.cfg.cdp_port}/devtools/page/{target_id}"
             page = CDP(ws_url, timeout=180)
             page.send("Network.enable")
+            _apply_traffic_saver(page, mode="normal")
             page.send("Page.enable")
             page.send("Runtime.enable")
             page.send("Browser.setDownloadBehavior", {

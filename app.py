@@ -53,7 +53,7 @@ from pydantic import model_validator, BaseModel, Field, SecretStr, field_validat
 
 from config import API_KEY_FROM_ENV, CFG
 import invites
-from engine import (ESSENTIAL_COOKIES, MAX_REFERENCE_IMAGE_BYTES,
+from engine import (traffic_saver_enabled, ESSENTIAL_COOKIES, MAX_REFERENCE_IMAGE_BYTES,
                     MAX_REFERENCE_IMAGES, MAX_REFERENCE_TOTAL_BYTES,
                     REFERENCE_MIME_EXT, MuseAttachmentRejectedError, MuseAuthError,
                     MuseEngine, MuseGenerationError,
@@ -69,7 +69,7 @@ from store import (
     needs_one_tap_renewal,
 )
 from generation_timing import QueuePolicy, QueueSettings, TaskTiming
-from proxy import normalize_server, request_proxy_context, split_proxy_url
+from proxy import aggregate_traffic_stats, normalize_server, request_proxy_context, split_proxy_url
 from thumbnails import (VIDEO_FORMATS, ThumbnailUnavailable, clear_thumbnail,
                         source_version, video_thumbnail)
 
@@ -3293,6 +3293,14 @@ def _apply_redeem_result(pool, result: dict) -> None:
         pool.mark_invalid(code, f"muse: {result.get('reason')}")
     else:
         pool.release_claim(code)
+
+
+@app.get("/admin/traffic")
+def admin_traffic(_=Depends(auth)):
+    """Proxy traffic relayed for all account browser sessions since startup, by target hostname only."""
+    stats = aggregate_traffic_stats()
+    stats["block_assets"] = traffic_saver_enabled()
+    return stats
 
 
 @app.get("/admin/invites")

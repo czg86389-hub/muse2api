@@ -757,11 +757,23 @@ class GeoTimezoneTests(unittest.TestCase):
         def worker():
             results.append(fp.get_profile(self.cfg, "geo-acc", proxy=self.PROXY)["timezone"])
 
-        with patch.object(fp, "_geo_fetch_json", side_effect=fake):
+        # Only release the in-flight lookup once all 4 workers have entered the
+        # coalescing helper; otherwise a late thread starts its own lookup (timing flake).
+        entered = []
+        real_once = fp._resolve_proxy_timezone_once
+
+        def counting_once(*a, **k):
+            entered.append(1)
+            return real_once(*a, **k)
+
+        with patch.object(fp, "_geo_fetch_json", side_effect=fake),                 patch.object(fp, "_resolve_proxy_timezone_once", side_effect=counting_once):
             threads = [__import__("threading").Thread(target=worker) for _ in range(4)]
             for t in threads:
                 t.start()
             self.assertTrue(started.wait(2))
+            deadline = __import__("time").time() + 2
+            while len(entered) < 4 and __import__("time").time() < deadline:
+                __import__("time").sleep(0.005)
             release.set()
             for t in threads:
                 t.join(3)
