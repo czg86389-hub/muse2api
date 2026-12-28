@@ -351,6 +351,7 @@ class Store:
                     a["video_timestamps"] = vts
                     a["video_cooldown_until"] = 0
                     a["video_cooldown_reason"] = ""
+                    a["video_cooldown_set_at"] = 0
                     a["video_quota_streak"] = 0
                     a["video_timeout_streak"] = 0
                     break
@@ -403,6 +404,7 @@ class Store:
 
                 a["video_cooldown_until"] = int(until)
                 a["video_cooldown_reason"] = (reason or "")[:200]
+                a["video_cooldown_set_at"] = now
                 wake_str = self.format_cooldown_wake(int(until), now)
                 if mode == "region":
                     tag = "地区受限冷却"
@@ -427,6 +429,7 @@ class Store:
                 if a["id"] == aid:
                     a["video_cooldown_until"] = 0
                     a["video_cooldown_reason"] = ""
+                    a["video_cooldown_set_at"] = 0
                     a["video_quota_streak"] = 0
                     a["video_timeout_streak"] = 0
                     a["video_cooldown_cleared_at"] = now
@@ -507,6 +510,7 @@ class Store:
                         if until > now and cur_until < until - 60:
                             a["video_cooldown_until"] = int(until)
                             a["video_cooldown_reason"] = err_txt[:200]
+                            a["video_cooldown_set_at"] = fts
                             a["video_quota_streak"] = max(1, int(a.get("video_quota_streak") or 0))
                             wake_str = self.format_cooldown_wake(int(until), now)
                             a["note"] = f"⏳ 视频7天额度冷却至 {wake_str}（24h已出 {len(merged)} 条）: {err_txt[:130]}"
@@ -527,21 +531,32 @@ class Store:
                                 changed = True
 
                 # 若账号自身已记录 7 天限额冷却原因（例如任务内换号成功未落入 tasks.json 失败项），
-                # 且旧版本只给了 <=6h 冷却，则升级补足至 7 天。
+                # 且旧版本只给了 <=6h 冷却，则升级补足至 7 天（每个冷却周期只补一次）。
+                # 锚点用冷却标记时间 video_cooldown_set_at，不能用 checked_at：checked_at 会被保活
+                # 不断刷新，每次重启都会把 7 天冷却再往后顺延，导致周限额冷却永远不结束。
                 saved_reason = str(a.get("video_cooldown_reason") or "")
                 checked_at = int(a.get("checked_at") or 0)
+                set_at = int(a.get("video_cooldown_set_at") or 0)
                 if (saved_reason and self.is_weekly_video_quota_reason(saved_reason)
                         and self._QUOTA_TEXT_RE.search(saved_reason)
                         and checked_at > cleared_at and now - checked_at <= self.VIDEO_WEEKLY_COOLDOWN_SEC):
                     # 若在 checked_at 之后有成功视频，说明额度已恢复，不重复冷却
                     newest_ok = max(merged) if merged else 0
-                    if newest_ok <= checked_at:
-                        until = checked_at + self.VIDEO_WEEKLY_COOLDOWN_SEC
-                        if until > now and cur_until < until - 60:
-                            a["video_cooldown_until"] = int(until)
-                            a["video_quota_streak"] = max(1, int(a.get("video_quota_streak") or 0))
-                            wake_str = self.format_cooldown_wake(int(until), now)
-                            a["note"] = f"⏳ 视频7天额度冷却至 {wake_str}（24h已出 {len(merged)} 条）: {saved_reason[:130]}"
+                    remaining = cur_until - now
+                    if newest_ok <= checked_at and not set_at:
+                        if 0 < remaining <= self.VIDEO_QUOTA_MAX_COOLDOWN:
+                            # 旧版本遗留的短冷却（<=6h）：按最后检测时间补足为 7 天，并记下锚点
+                            until = checked_at + self.VIDEO_WEEKLY_COOLDOWN_SEC
+                            if until > now and cur_until < until - 60:
+                                a["video_cooldown_until"] = int(until)
+                                a["video_cooldown_set_at"] = checked_at
+                                a["video_quota_streak"] = max(1, int(a.get("video_quota_streak") or 0))
+                                wake_str = self.format_cooldown_wake(int(until), now)
+                                a["note"] = f"⏳ 视频7天额度冷却至 {wake_str}（24h已出 {len(merged)} 条）: {saved_reason[:130]}"
+                                changed = True
+                        elif remaining > self.VIDEO_QUOTA_MAX_COOLDOWN:
+                            # 已被旧逻辑补成 7 天的冷却：只冻结锚点，后续重启不再顺延
+                            a["video_cooldown_set_at"] = max(1, cur_until - self.VIDEO_WEEKLY_COOLDOWN_SEC)
                             changed = True
             if changed:
                 _write(self.cfg.accounts_file, self.accounts)
