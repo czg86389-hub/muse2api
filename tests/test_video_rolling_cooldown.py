@@ -200,10 +200,30 @@ with tempfile.TemporaryDirectory() as home:
     a3_obj["video_timestamps"] = []
     a3_obj["video_cooldown_until"] = now + 300
     a3_obj["video_cooldown_reason"] = "账号视频/媒体额度已耗尽: 过去 7 天的视频 limit 已用完"
+    a3_obj.pop("video_cooldown_set_at", None)  # legacy account written by an older version
     a3_obj["checked_at"] = now - 3600
     app.store.seed_video_history_from_tasks()
     assert (a2_obj["video_cooldown_until"] - now) > 6 * 86400, f"expected ~6.5d left for a2, got {a2_obj['video_cooldown_until'] - now}s"
     assert (a3_obj["video_cooldown_until"] - now) > 6 * 86400, f"expected ~6.9d left for a3, got {a3_obj['video_cooldown_until'] - now}s"
+
+    # Repeated restarts after keepalive refreshes checked_at must NOT keep pushing the
+    # 7-day weekly cooldown forward (regression: checked_at was used as the anchor).
+    upgraded_until = a3_obj["video_cooldown_until"]
+    a3_obj["checked_at"] = now - 60  # keepalive just refreshed checked_at
+    app.store.seed_video_history_from_tasks()
+    assert a3_obj["video_cooldown_until"] == upgraded_until, (
+        f"weekly cooldown must not extend on restart: {a3_obj['video_cooldown_until']} != {upgraded_until}")
+
+    # A long cooldown already upgraded by the buggy build (no video_cooldown_set_at) is frozen, not extended.
+    a3_obj.pop("video_cooldown_set_at", None)
+    frozen_until = a3_obj["video_cooldown_until"]
+    a3_obj["checked_at"] = now - 60
+    app.store.seed_video_history_from_tasks()
+    assert a3_obj["video_cooldown_until"] == frozen_until, "legacy long cooldown must not extend on restart"
+    assert a3_obj.get("video_cooldown_set_at"), "legacy long cooldown must be frozen with a set_at anchor"
+    a3_obj["checked_at"] = now - 30
+    app.store.seed_video_history_from_tasks()
+    assert a3_obj["video_cooldown_until"] == frozen_until, "frozen legacy cooldown must stay fixed"
 
     # All 3 accounts are now cooling -> POST /v1/videos fast-fails with HTTP 503 ("无可用渠道")
     import asyncio
