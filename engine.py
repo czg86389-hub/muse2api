@@ -35,6 +35,7 @@ import unicodedata
 
 from cdp import CDP, http_json
 from proxy import HTTPProxyRelay, request_proxy_context
+import fingerprint
 
 log = logging.getLogger("muse2api")
 
@@ -488,6 +489,9 @@ class MuseEngine:
                 f"--user-data-dir={self.cfg.profile_dir}",
                 "about:blank",
             ]
+            if fingerprint.fingerprint_enabled(self.cfg):
+                # 仅合入与账号无关的反自动化开关；按账号指纹在各账号页面会话上经 CDP 覆盖
+                args = fingerprint.merge_launch_args(args)
             # 尝试复用已有健康 CDP
             if not self.proc:
                 try:
@@ -1204,6 +1208,18 @@ class MuseEngine:
         except Exception as e:  # noqa: BLE001
             log.warning("保存轮换后的 cookie 失败 %s: %s", account_id, e)
 
+    def _apply_account_fingerprint(self, page, account_id: str | None):
+        """为该账号应用持久化的独立浏览器指纹（UA/Client Hints、视口、时区、语言、注入脚本）。"""
+        if not fingerprint.fingerprint_enabled(self.cfg):
+            return None
+        try:
+            profile = fingerprint.get_profile(self.cfg, account_id)
+            fingerprint.apply_to_page(page, profile)
+            return profile
+        except Exception as e:  # noqa: BLE001
+            log.warning("应用账号指纹失败（%s），本次不应用指纹覆盖", type(e).__name__)
+            return None
+
     def ensure_page(self, cookies: dict, expires: dict | None = None, account_id: str | None = None):
         resolver = getattr(self, "proxy_resolver", None)
         local = self._ensure_local()
@@ -1253,6 +1269,8 @@ class MuseEngine:
         page = self._open_page(proxy=proxy) if proxy else self._open_page()
         self.page = page  # Cleanup must also own pages that never become ready.
         self._ensure_local().proxy_config = proxy
+        # 指纹覆盖必须在首次 Page.navigate 之前注入，且在该账号独立 BrowserContext 的页面会话上生效
+        self._apply_account_fingerprint(page, account_id)
         self._apply_cookies(page, cookies, expires)
         page.send("Page.navigate", {"url": "https://muse.ai/thread/new"})
         _raw_lw = getattr(self.cfg, "login_wait", None)
