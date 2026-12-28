@@ -1691,7 +1691,8 @@ class MuseEngine:
 
     def _wait_attachment(self, baseline_src: str, timeout: int, expect: str,
                          on_progress=None, base_agent_cnt: int = 0,
-                         base_att_cnt: int = 0, stop_event=None, baseline_sources=None) -> dict | None:
+                         base_att_cnt: int = 0, stop_event=None, baseline_sources=None,
+                         observations=None) -> dict | None:
         baseline_sources = set(baseline_sources or ()) | {baseline_src}
         deadline = time.time() + timeout
         t_start = time.time()
@@ -1787,6 +1788,8 @@ class MuseEngine:
                       and src and src not in baseline_sources
                       and time.time() >= viewer_retry_at):
                     # 聊天里只有封面：点开查看器取真正的 <video> 源，绝不拿封面冒充成品。
+                    if observations is not None:
+                        observations["viewer"] = True
                     resolved = self._open_video_viewer(src)
                     viewer_retry_at = time.time() + 20.0
                     if resolved and resolved.get("src") and resolved["src"] not in baseline_sources:
@@ -1823,6 +1826,9 @@ class MuseEngine:
             has_stop = bool(st.get("stop"))
             path = st.get("path") or ""
             seen_stop = seen_stop or has_stop
+            if observations is not None:
+                observations.update(bubble=observations.get("bubble", False) or cur_cnt > base_agent_cnt,
+                                    stop=seen_stop, card=observations.get("card", False) or pending_card)
             state = (cur_cnt, cur_txt, len(atts), has_stop, path)
             if previous_state is None or state != previous_state:
                 last_activity = time.time()
@@ -2991,24 +2997,26 @@ class MuseEngine:
                  timeout: int = 240, expires: dict | None = None, account_id: str | None = None,
                  on_progress=None, reference_image: str | None = None,
                  reference_images: list[str] | None = None,
-                 stop_event=None) -> dict:
+                 stop_event=None, observations=None) -> dict:
         deadline = time.monotonic() + timeout
         self.ensure_page(cookies, expires, account_id=account_id)
         self.reset_thread(for_chat=False)
         self._scroll_bottom()
         refs = list(reference_images or ([] if not reference_image else [reference_image]))
+        if observations is not None and refs:
+            observations["stage"] = "upload"
         upload = self._attach_images(refs) if refs else None
         if not refs:
             self._clear_attachments()
         try:
             return self._generate_attached(prompt, expect, deadline, on_progress,
-                                           stop_event, (upload or {}).get("hashes") or set())
+                                           stop_event, (upload or {}).get("hashes") or set(), observations)
         finally:
             if upload:
                 shutil.rmtree(upload["dir"], ignore_errors=True)
 
     def _generate_attached(self, prompt: str, expect: str, deadline: float,
-                           on_progress, stop_event, upload_hashes: set) -> dict:
+                           on_progress, stop_event, upload_hashes: set, observations=None) -> dict:
         atts_before = self.attachments()
         baseline_sources = {a.get(k) for a in atts_before for k in ("src", "vSrc", "iSrc") if a.get(k)}
         base = atts_before[-1] if atts_before else {}
@@ -3016,6 +3024,8 @@ class MuseEngine:
         base_agent_cnt = self._agent_count()
         if time.monotonic() >= deadline:
             raise MuseGenerationError("任务准备超时，已停止发送")
+        if observations is not None:
+            observations["stage"] = "submit"
         if self._send(prompt) not in ("clicked", "enter-sent"):
             raise MuseGenerationError("提示词发送未确认，已停止生成")
         os.makedirs(self.cfg.media_dir, exist_ok=True)
@@ -3039,16 +3049,19 @@ class MuseEngine:
         while time.monotonic() < deadline:
             if stop_event is not None and stop_event.is_set():
                 raise MuseGenerationError("任务已取消")
+            if observations is not None:
+                observations["stage"] = "wait"
             att = self._wait_attachment(
                 baseline_src, max(0, deadline - time.monotonic()), expect, on_progress=on_progress,
                 base_agent_cnt=base_agent_cnt, base_att_cnt=base_media_att_cnt,
-                stop_event=stop_event, baseline_sources=baseline_sources
+                stop_event=stop_event, baseline_sources=baseline_sources, observations=observations
             )
             if not att:
-                self._debug_dump("no-attachment")
                 raise MuseGenerationError("等待生成超时，未出现新的生成结果")
 
             try:
+                if observations is not None:
+                    observations["stage"] = "extract"
                 data = mime = url = None
                 selected_src = (att.get("vSrc") if expect == "video" else None) or att.get("src") or ""
                 out_w, out_h = att.get("w"), att.get("h")
@@ -3070,10 +3083,10 @@ class MuseEngine:
                     if not data:
                         data, mime, url = self.extract_bytes(selected_src, expect=expect)
                 except Exception:  # noqa: BLE001
-                    self._debug_dump("extract-fail")
+                    log.warning("附件提取失败，尝试下载")
 
                 if data and hashlib.sha256(data).hexdigest() in upload_hashes:
-                    log.warning("命中的附件是本次上传的参考素材，忽略并继续等待: %s", selected_src[:80])
+                    log.warning("命中的附件是本次上传的参考素材，忽略并继续等待")
                     baseline_sources |= {att.get(k) for k in ("src", "vSrc", "iSrc") if att.get(k)}
                     time.sleep(0.1)
                     continue
@@ -3133,25 +3146,3 @@ class MuseEngine:
             if e in (url or "").lower():
                 return e
         return ".mp4" if expect == "video" else ".png"
-
-    def _debug_dump(self, tag: str):
-        try:
-            info = self.page.js(
-                "JSON.stringify({atts:[...document.querySelectorAll('" + ATT_SEL + "')]"
-                ".map(function(a){var m=a.querySelector('img,video');return {"
-                "tid:a.getAttribute('data-testid'),"
-                "src:m?(m.currentSrc||m.src||'').slice(0,60):''};}),"
-                "buttons:[...document.querySelectorAll('button,[role=button]')]"
-                ".filter(b=>b.offsetParent!==null)"
-                ".map(b=>b.getAttribute('aria-label')||b.innerText.trim().slice(0,20))"
-                ".filter(Boolean).slice(-40),"
-                "agentHtml:(()=>{var bs=[...document.querySelectorAll('div[class*=\"hatch-chat-groupable-bubble\"]')]"
-                ".filter(b=>/hatch-agent-bubble-bg/.test(b.className||''));"
-                "return bs.length?(bs[bs.length-1].outerHTML||'').slice(0,6000):'';})(),"
-                "dialogs:[...document.querySelectorAll('[role=dialog],[aria-modal=true]')].length,"
-                "tail:document.body.innerText.slice(-500)})")
-            with open(os.path.join(self.cfg.data_dir, f"debug-{tag}.json"), "w",
-                      encoding="utf-8") as f:
-                f.write(str(info))
-        except Exception:  # noqa: BLE001
-            pass

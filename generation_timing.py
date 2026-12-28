@@ -40,6 +40,21 @@ class TaskTiming:
         self.created = time.monotonic()
         self.queue_elapsed = 0.0
         self.started = False
+        self._diagnostics = []
+        self._lock = threading.Lock()
+
+    def diagnostic(self, attempt, branch, observations):
+        # Parallel attempts share this task, never a page snapshot or global file.
+        entry = {"attempt": attempt, "branch": branch}
+        stage = observations.get("stage")
+        if stage in ("prepare", "upload", "submit", "wait", "extract"):
+            entry["stage"] = stage
+        for key in ("bubble", "stop", "card", "viewer"):
+            if isinstance(observations.get(key), bool):
+                entry[key] = observations[key]
+        with self._lock:
+            self._diagnostics.append(entry)
+            self.store.update_task(self.task_id, diagnostics=self._diagnostics.copy())
 
     def queued(self, seconds):
         self.queue_elapsed = seconds
