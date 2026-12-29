@@ -91,6 +91,30 @@ with tempfile.TemporaryDirectory(prefix="muse-upload-check-", dir=Path.home()) a
             assert response["result"]["result"]["value"] == upload.read_text(), response
             assert page.js("document.querySelector('.chat-user-bubble input').files.length") == 0
             print("PASS: old/new layouts, history exclusion, correct input and actual file bytes", flush=True)
+
+            field = '<input type="file" id="target" hidden>'
+            editor = '<textarea></textarea>'
+            deep = '<div>' * 6 + editor + '</div>' * 6
+            hidden = '<form hidden><textarea></textarea><input type="file" id="old"></form>'
+            cases = [
+                (hidden + '<section>' + deep + field + '</section>', 'target'),
+                ('<section>' + deep + field + '</section>', 'target'),
+                ('<form>' + editor + field + '<input type="file" disabled></form>', 'target'),
+                ('<section>' + editor + '<form>' + field + '</form></section>', None),
+                ('<section>' + editor + field + '<input type="file"></section>', None),
+                ('<section>' + editor + '</section><aside>' + field + '</aside>', None),
+                ('<form>' + editor + field + '</form><form>' + editor + '</form>', None),
+            ]
+            failures = []
+            for index, (html, expected) in enumerate(cases):
+                page.js('document.body.innerHTML=' + json.dumps('<main>' + html + '</main>'))
+                actual = page.js('(' + engine._FILE_INPUT_JS + ')?.id || null')
+                if actual != expected:
+                    failures.append((index, actual, expected))
+            assert not failures, failures
+            page.js('document.body.innerHTML=' + json.dumps(hidden + '<form>' + editor + field + '</form>'))
+            engine._set_input_files([str(upload)])
+            assert page.js('target.files.length === 1 && old.files.length === 0')
     finally:
         if page:
             try:

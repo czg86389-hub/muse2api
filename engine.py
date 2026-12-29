@@ -1521,15 +1521,21 @@ class MuseEngine:
     # 检查「文字真的进了输入框 + Send 按钮真的被渲染出来」。
     # 两个条件缺一不可：Send 按钮只有 React state 里有文字才会渲染 ——
     # 它在，就说明 React 真的收到了输入（不是 DOM value 被改了而已）。
+    _COMPOSER_TEXTAREA_JS = """(function(){
+        var fields = Array.from(document.querySelectorAll('textarea')).filter(function(t){
+            return t.getClientRects().length && getComputedStyle(t).visibility === 'visible'
+                && !t.closest('aside,nav,[hidden],[inert],[aria-hidden=true],'
+                    + '[class*=chat-user-bubble],[class*="group/msg"],[class*=hatch-chat-groupable-bubble]');
+        });
+        if (fields.includes(document.activeElement)) return document.activeElement;
+        return fields.length === 1 ? fields[0] : null;
+    })()"""
     _SEND_BUTTON_JS = r"""(function(){
         function visible(e){
             return e.getClientRects().length > 0
                 && getComputedStyle(e).visibility !== 'hidden';
         }
-        var ta = document.activeElement;
-        if (!ta || !ta.matches('textarea') || !visible(ta)) {
-            ta = Array.from(document.querySelectorAll('textarea')).find(visible);
-        }
+        var ta = """ + _COMPOSER_TEXTAREA_JS + r""";
         if (!ta) return null;
         var label = /^(?:send(?:\s+message)?|发送(?:消息)?|發送(?:訊息)?|傳送(?:訊息)?|送出)$/i;
         var testId = /^(?:hatch-composer-send-button|composer-send-button|send-button)$/i;
@@ -1557,7 +1563,7 @@ class MuseEngine:
         " || b.getAttribute('aria-disabled') === 'true' || b.closest('[inert]')"
     )
     _SEND_STATE_JS = (
-        "(function(){var ta=document.querySelector('textarea');"
+        "(function(){var ta=" + _COMPOSER_TEXTAREA_JS + ";"
         "var b=" + _SEND_BUTTON_JS + ";"
         "return JSON.stringify({v:ta?ta.value:'',btn:b?("
         + _SEND_DISABLED_JS + "?2:1):0});})()"
@@ -1573,7 +1579,7 @@ class MuseEngine:
         # 1. 确保 textarea 滚动到视口中央并获得真实焦点
         try:
             self.page.js("""(function(){
-                var ta = document.querySelector('textarea');
+                var ta = """ + self._COMPOSER_TEXTAREA_JS + """;
                 if (ta) {
                     ta.scrollIntoView({block: 'center', inline: 'nearest'});
                     ta.focus();
@@ -1584,7 +1590,7 @@ class MuseEngine:
         time.sleep(0.1)
 
         rect = self.page.js(
-            "(function(){var t=document.querySelector('textarea');if(!t)return null;"
+            "(function(){var t=" + self._COMPOSER_TEXTAREA_JS + ";if(!t)return null;"
             "var r=t.getBoundingClientRect();"
             "return JSON.stringify({x:Math.round(r.left+r.width/2),"
             "y:Math.round(r.top+r.height/2)});})()")
@@ -1600,7 +1606,7 @@ class MuseEngine:
         # 触发 React 18 原型 setter 以及 input/change 事件以同步发送按钮状态
         # （对于 DeepSeek/Codex 等 100KB+ 超长上下文，直接走原型 setter 仅需 <1s，避免 Input.insertText 逐字注入卡死）
         _SETTER_JS = (
-            "(function(t){var ta=document.querySelector('textarea');"
+            "(function(t){var ta=" + self._COMPOSER_TEXTAREA_JS + ";"
             "if(!ta) return 0;"
             "ta.focus();"
             "var s=Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set;"
@@ -1636,7 +1642,7 @@ class MuseEngine:
                     self.page.send("Input.dispatchKeyEvent", params)
                 time.sleep(1.0)
                 try:
-                    if self.page.js("!(document.querySelector('textarea')||{value:''}).value"):
+                    if self.page.js("!(" + self._COMPOSER_TEXTAREA_JS + "||{value:''}).value"):
                         clicked = "enter-sent"
                         break
                 except Exception:
@@ -1648,7 +1654,7 @@ class MuseEngine:
         """输入框里还留着什么（没发出去的附件 / 文字）；空串 = 输入框是空的。读不到时按空处理（不误判）。"""
         try:
             n = int(self.page.js(self._ATTACHED_COUNT_JS) or 0)
-            t = int(self.page.js("(document.querySelector('textarea')||{value:''}).value.length") or 0)
+            t = int(self.page.js("(" + self._COMPOSER_TEXTAREA_JS + "||{value:''}).value.length") or 0)
         except Exception:  # noqa: BLE001
             return ""
         parts = []
@@ -2760,77 +2766,72 @@ class MuseEngine:
                     f"读取本地参考图失败: {type(exc).__name__}") from exc
         raise MuseGenerationError("参考图必须是 URL、Data URL、本地图片或有效 Base64")
 
+    # The file input itself is often hidden. Resolve its owner from the visible editor.
+    _COMPOSER_ROOTS_JS = """
+        var editor = """ + _COMPOSER_TEXTAREA_JS + """;
+        var excluded = 'aside,nav,[inert],[class*=chat-user-bubble],[class*="group/msg"],'
+            + '[class*=hatch-chat-groupable-bubble]';
+        function __composerRoots(){
+            if (!editor) {
+                if (document.querySelector('textarea')) return [];
+                var overlays = document.querySelectorAll('[data-testid="hatch-composer-placeholder-overlay"]');
+                var form = overlays.length === 1 && overlays[0].closest('form');
+                return form && form.getClientRects().length ? [form] : [];
+            }
+            var scope = editor.form || editor.closest('section,footer,[data-testid="hatch-composer"]');
+            if (scope) return [scope];
+            var roots = [];
+            for (var el = editor.parentElement; el && !el.matches('body,main,[role=main]'); el = el.parentElement) {
+                if (el.parentElement === document.body && el !== editor.parentElement) break;
+                roots.push(el);
+            }
+            return roots;
+        }
+        function controls(selector, accept){
+            for (var root of __composerRoots()) {
+                var hits = Array.from(root.querySelectorAll(selector)).filter(function(el){
+                    if (el.closest(excluded) || el.matches(':disabled,[aria-disabled=true]')) return false;
+                    if (el.form !== (editor ? editor.form : root)) return false;
+                    if (el.parentElement.closest('[hidden],[aria-hidden=true]')) return false;
+                    return !accept || accept(el);
+                });
+                if (hits.length) return hits;
+            }
+            return [];
+        }
+    """
+    _FILE_INPUT_JS = "(function(){" + _COMPOSER_ROOTS_JS + """
+        var hits = controls('input[type="file"]');
+        return hits.length === 1 ? hits[0] : null;
+    })()"""
+    _ATTACHMENTS_JS = _COMPOSER_ROOTS_JS + r"""
+        var buttons = controls('button[aria-label]', function(b){
+            return /remove\s*attachment|移除附件|删除附件/i.test(b.getAttribute('aria-label'));
+        });
+    """
+    _ATTACHED_COUNT_JS = "(function(){" + _ATTACHMENTS_JS + "return buttons.length;})()"
+
     def _clear_attachments(self):
-        """清除聊天输入框里遗留的附件缩略图（兼容中/英文 UI）。"""
+        """只清理当前输入区的附件。"""
         try:
-            self.page.js(
-                "(function(){"
-                "var btns=Array.from(document.querySelectorAll('button[aria-label]')).filter(function(b){"
-                "var al=b.getAttribute('aria-label')||'';"
-                "return /remove\\s*attachment|移除附件|删除附件|移除|删除/i.test(al);"
-                "});"
-                "btns.forEach(function(b){b.click();});"
-                "Array.from(document.querySelectorAll('input[type=\"file\"]')).forEach(function(inp){inp.value='';});"
-                "return btns.length;"
-                "})()")
+            self.page.js("(function(){" + self._ATTACHMENTS_JS + """
+                buttons.forEach(function(b){ b.click(); });
+                var inputs = controls('input[type="file"]');
+                if (inputs.length === 1) inputs[0].value = '';
+            })()""")
             time.sleep(0.3)
         except Exception:
             pass
 
-    # 新版 muse 页面已没有 hatch-composer-placeholder-overlay，也不包 <form>：
-    # 输入框所在容器是 textarea 往上第二层，附件的「Remove attachment」按钮在那里。
-    # 旧结构（overlay / form）优先，新结构从 textarea 逐级向上找最近的一层。
-    _COMPOSER_ROOTS_JS = """
-        function __composerRoots(){
-            var ov = document.querySelector('[data-testid="hatch-composer-placeholder-overlay"]');
-            var legacy = ov ? (ov.closest('form') || ov.parentElement.parentElement.parentElement) : null;
-            if (legacy) return [legacy];
-            var ta = document.querySelector('textarea');
-            if (!ta) return [];
-            var form = ta.closest('form');
-            if (form) return [form];
-            var out = [], el = ta.parentElement;
-            for (var i = 0; i < 4 && el && el !== document.body; i++) { out.push(el); el = el.parentElement; }
-            return out;
-        }
-    """
-
-    _FILE_INPUT_JS = "(function(){" + _COMPOSER_ROOTS_JS + """
-        var inputs = Array.from(document.querySelectorAll('input[type="file"]'));
-        var roots = __composerRoots();
-        for (var r of roots) {
-            var hit = inputs.find(function(x){ return r.contains(x); });
-            if (hit) return hit;
-        }
-        return null;
-    })()"""
-
-    _ATTACHED_COUNT_JS = "(function(){" + _COMPOSER_ROOTS_JS + """
-        var rx = /remove\\s*attachment|移除附件|删除附件/i;
-        var bubble = '[class*=chat-user-bubble], [class*="group/msg"], [class*=hatch-chat-groupable-bubble]';
-        var roots = __composerRoots();
-        for (var r of roots) {
-            var n = Array.from(r.querySelectorAll('button[aria-label]')).filter(function(b){
-                return rx.test(b.getAttribute('aria-label') || '') && !b.closest(bubble);
-            }).length;
-            if (n) return n;
-        }
-        return 0;
-    })()"""
+    UPLOAD_CONTROL_WAIT_SECONDS = 15.0
+    UPLOAD_CONTROL_POLL_SECONDS = 0.25
 
     _COMPOSER_ALERT_JS = "(function(){" + _COMPOSER_ROOTS_JS + """
         var rx = /too\\s+large\\s+to\\s+attach|too\\s+large\\s*\\(\\d+\\s*MP\\)|failed\\s+to\\s+attach|file\\s+size\\s+is\\s+limited|video\\s+size\\s+is\\s+limited|couldn['’]t\\s+(?:upload|attach)|unsupported\\s+file\\s+type|图片过大|文件过大|无法附加/i;
-        var bubble = '[class*=chat-user-bubble], [class*="group/msg"], [class*=hatch-chat-groupable-bubble]';
-        var roots = __composerRoots();
-        var scopes = [];
-        for (var r of roots) {
-            scopes.push(r);
-            if (r.parentElement && r.parentElement !== document.body) scopes.push(r.parentElement);
-        }
-        for (var sc of scopes) {
+        for (var sc of __composerRoots()) {
             var nodes = sc.querySelectorAll('[role="alert"], [role="status"], p, span, div');
             for (var el of nodes) {
-                if (el.closest(bubble)) continue;
+                if (el.closest(excluded) || !el.getClientRects().length) continue;
                 if (el.children && el.children.length > 3) continue;
                 var t = (el.innerText || el.textContent || '').trim();
                 if (t && t.length <= 240 && rx.test(t)) return t;
@@ -2877,17 +2878,32 @@ class MuseEngine:
                 out[file_pos] = (index, new_data, new_mime)
         return out, extra_hashes
 
-    def _set_input_files(self, paths: list[str]):
-        """用 CDP 直接把磁盘文件交给上传控件（大视频不再经 base64 注入页面）。"""
-        res = self.page.send("Runtime.evaluate", {
-            "expression": self._FILE_INPUT_JS, "returnByValue": False})
-        object_id = (res.get("result", {}).get("result", {}) or {}).get("objectId")
-        if not object_id:
-            raise MuseGenerationError("找不到上传控件，已停止生成")
-        self.page.send("DOM.setFileInputFiles",
-                       {"files": paths, "objectId": object_id}, timeout=60)
+    def _set_input_files(self, paths: list[str], deadline=float("inf"), stop_event=None):
+        """用 CDP 直接把磁盘文件交给上传控件（大视频不再经 base64 注入页面）。
 
-    def _attach_images(self, image_data: list[str]) -> dict | None:
+        输入区就绪后上传控件可能延迟挂载：有界轮询等待当前输入区唯一的上传控件出现，
+        超时仍找不到才报错终止（只查 composer，不扩大范围，多义时不猜）。
+        """
+        lookup_end = min(deadline, time.monotonic() + self.UPLOAD_CONTROL_WAIT_SECONDS)
+        while (remaining := lookup_end - time.monotonic()) > 0:
+            if stop_event is not None and stop_event.is_set():
+                raise MuseGenerationError("任务已取消")
+            res = self.page.send("Runtime.evaluate", {
+                "expression": self._FILE_INPUT_JS, "returnByValue": False}, timeout=remaining)
+            object_id = (res.get("result", {}).get("result", {}) or {}).get("objectId")
+            remaining = lookup_end - time.monotonic()
+            if remaining <= 0:
+                break
+            if object_id:
+                if stop_event is not None and stop_event.is_set():
+                    raise MuseGenerationError("任务已取消")
+                self.page.send("DOM.setFileInputFiles", {"files": paths, "objectId": object_id},
+                               timeout=min(60, deadline - time.monotonic()))
+                return
+            time.sleep(min(self.UPLOAD_CONTROL_POLL_SECONDS, remaining))
+        raise MuseGenerationError("找不到上传控件，已停止生成")
+
+    def _attach_images(self, image_data: list[str], deadline=float("inf"), stop_event=None) -> dict | None:
         """逐个附加参考素材（图片/视频/音频/文档），并确认全部进入输入框。
 
         返回 {"dir": 临时目录, "hashes": 素材 sha256 集合}；调用方在生成结束后
@@ -2940,44 +2956,43 @@ class MuseEngine:
             # A remove button proves attachment presence, not upstream processing success.
             # Wait for each file to mount before feeding the next one so rapid consecutive
             # DOM.setFileInputFiles calls do not overwrite React's in-flight upload state.
-            deadline = time.monotonic() + max(30.0, 15.0 * len(file_paths))
+            deadline = min(deadline, time.monotonic() + max(30.0, 15.0 * len(file_paths)))
             attached_count = 0
             for expected, path in enumerate(file_paths, 1):
                 try:
-                    self._set_input_files([path])
+                    self._set_input_files([path], deadline, stop_event)
                 except MuseGenerationError:
                     raise
                 except Exception as e:
                     raise MuseGenerationError("附加参考素材失败，已停止生成") from e
-                retry_at = time.monotonic() + 8.0
-                retried = False
+                # A delayed preview does not prove that the file was dropped.
                 while time.monotonic() < deadline:
+                    if stop_event is not None and stop_event.is_set():
+                        raise MuseGenerationError("任务已取消")
                     attached_count = int(self.page.js(self._ATTACHED_COUNT_JS) or 0)
-                    if attached_count >= expected:
+                    if attached_count > expected:
+                        raise MuseGenerationError("参考素材数量异常，已停止生成")
+                    if attached_count == expected:
                         break
                     alert_text = self._read_composer_alert()
                     if alert_text:
-                        time.sleep(0.5)
+                        time.sleep(min(0.5, max(0, deadline - time.monotonic())))
                         attached_count = int(self.page.js(self._ATTACHED_COUNT_JS) or 0)
-                        if attached_count >= expected:
+                        if attached_count == expected:
                             break
                         raise MuseAttachmentRejectedError(
                             f"参考素材被 Muse 拒绝（{attached_count}/{len(file_paths)}）: {alert_text}")
-                    if not retried and time.monotonic() >= retry_at:
-                        retried = True
-                        try:
-                            self._set_input_files([path])
-                        except MuseGenerationError:
-                            raise
-                        except Exception as e:
-                            raise MuseGenerationError("附加参考素材失败，已停止生成") from e
-                    time.sleep(0.3)
+                    time.sleep(min(0.3, max(0, deadline - time.monotonic())))
                 else:
                     raise MuseGenerationError(
                         f"参考素材上传未确认（{attached_count}/{len(file_paths)}），已停止生成")
                 if expected < len(file_paths):
-                    time.sleep(0.25)
-            time.sleep(0.5)
+                    time.sleep(min(0.25, max(0, deadline - time.monotonic())))
+            time.sleep(min(0.5, max(0, deadline - time.monotonic())))
+            if stop_event is not None and stop_event.is_set():
+                raise MuseGenerationError("任务已取消")
+            if time.monotonic() >= deadline or self.page.js(self._ATTACHED_COUNT_JS) != len(file_paths):
+                raise MuseGenerationError("参考素材上传未确认，已停止生成")
             return {"dir": upload_dir, "hashes": hashes}
         except Exception:
             shutil.rmtree(upload_dir, ignore_errors=True)
@@ -2997,7 +3012,7 @@ class MuseEngine:
         self.reset_thread(for_chat=False)
         self._scroll_bottom()
         refs = list(reference_images or ([] if not reference_image else [reference_image]))
-        upload = self._attach_images(refs) if refs else None
+        upload = self._attach_images(refs, deadline, stop_event) if refs else None
         if not refs:
             self._clear_attachments()
         try:
