@@ -55,7 +55,7 @@ from config import API_KEY_FROM_ENV, CFG
 from engine import (ESSENTIAL_COOKIES, MAX_REFERENCE_IMAGE_BYTES,
                     MAX_REFERENCE_IMAGES, MAX_REFERENCE_TOTAL_BYTES,
                     REFERENCE_MIME_EXT, MuseAttachmentRejectedError, MuseAuthError,
-                    MuseEngine, MuseGenerationError,
+                    MuseEngine, MuseGenerationError, MuseSubmissionUnknown,
                     MuseModelRefusalError, RefImageSafetyError, reference_kind)
 from engine import MuseDeliveryError, MuseProxyError, MuseQuotaExhaustedError, MuseServiceBusyError, MuseSessionUnavailable
 import shutil
@@ -1677,19 +1677,23 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                                       timeout=remaining, expires=cur_acc.get("cookies_exp"),
                                       account_id=cur_acc["id"], on_progress=on_progress,
                                       reference_image=reference_image, **engine_kwargs)
-                store.mark(cur_acc["id"], True, "")
-                if kind == "video":
-                    res["video_completed_at"] = store.record_video_success(cur_acc["id"])
-                _sync_cookies(cur_acc["id"])
-                return res, cur_acc["id"]
             except Exception as exc:  # noqa: BLE001 - dispatched below
                 if cancelled():
                     raise MuseCancelledError("另一路并行生成已先出片，本路已取消") from exc
                 if isinstance(exc, MuseServiceBusyError):
                     _note_overload()
                 last_exc = _record_generation_failure(cur_acc, exc, kind=kind)
+            else:
+                # A local bookkeeping failure must never resubmit a completed generation.
+                store.mark(cur_acc["id"], True, "")
+                if kind == "video":
+                    res["video_completed_at"] = store.record_video_success(cur_acc["id"])
+                _sync_cookies(cur_acc["id"])
+                return res, cur_acc["id"]
             if on_error:
                 on_error(str(last_exc))
+            if isinstance(last_exc, MuseSubmissionUnknown):
+                raise last_exc
         # A retry that only ran out of time says less than the outage that caused it.
         if first_busy is not None and not isinstance(last_exc, (MuseServiceBusyError, MuseModelRefusalError,
                                                                  MuseAttachmentRejectedError, MuseAuthError)):

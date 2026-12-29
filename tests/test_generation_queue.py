@@ -76,6 +76,51 @@ class GenerationQueueTests(unittest.TestCase):
             with self.assertRaisesRegex(app.MuseGenerationError,'排队时限'):app._run_generation('x','video',1)
         generate.assert_not_called()
 
+    def test_uncertain_submission_stops_the_attempt(self):
+        engine = app.engine
+        for failure in (app.MuseDeliveryError('unconfirmed'), TimeoutError('lost reply'),
+                        app.MuseGenerationError('no result')):
+            with self.subTest(failure=failure), patch.object(engine, 'ensure_page'), \
+                    patch.object(engine, '_scroll_bottom'), patch.object(engine, '_clear_attachments'), \
+                    patch.object(engine, 'attachments', return_value=[]), patch.object(engine, '_agent_count', return_value=0), \
+                    patch.object(engine, '_send', return_value='clicked') as send, \
+                    patch.object(engine, '_wait_attachment', side_effect=failure):
+                with self.assertRaises(app.MuseGenerationError):
+                    app._run_generation('fixture', 'video', 180)
+                self.assertEqual(send.call_count, 1)
+                self.assertFalse(app.ACCOUNT_POOL.busy_accounts)
+                self.assertFalse(app.GEN_LOCK.locked())
+
+    def test_local_record_failure_never_replays_success(self):
+        with patch.object(app.engine, 'generate', return_value={'filename': 'fixture.mp4'}) as generate, \
+                patch.object(app.store, 'record_video_success', side_effect=OSError('write failed')):
+            with self.assertRaisesRegex(OSError, 'write failed'):
+                app._run_generation('fixture', 'video', 180)
+        generate.assert_called_once()
+        self.assertFalse(app.ACCOUNT_POOL.busy_accounts)
+        self.assertFalse(app.GEN_LOCK.locked())
+
+    def test_click_reply_lost_does_not_fall_back_to_keys(self):
+        engine = app.engine
+        page = unittest.mock.Mock()
+        def evaluate(script):
+            if 'getBoundingClientRect' in script:
+                return json.dumps({'x': 5, 'y': 5})
+            if script == engine._CLICK_SEND_JS:
+                raise TimeoutError('reply lost')
+            if script == engine._SEND_STATE_JS:
+                return json.dumps({'v': 'fixture', 'btn': 1})
+            return 7
+        page.js.side_effect = evaluate
+        with patch.object(engine, 'ensure_page'), patch.object(engine, '_scroll_bottom'), \
+                patch.object(engine, '_clear_attachments'), patch.object(engine, 'attachments', return_value=[]), \
+                patch.object(engine, '_agent_count', return_value=0), patch.object(engine._local, 'page', page, create=True), \
+                patch.object(engine, '_wait_attachment', return_value=None):
+            with self.assertRaises(app.MuseGenerationError):
+                app._run_generation('fixture', 'video', 10)
+        self.assertEqual(page.js.call_args_list.count(unittest.mock.call(engine._CLICK_SEND_JS)), 1)
+        self.assertFalse(any(call.args[0] == 'Input.dispatchKeyEvent' for call in page.send.call_args_list))
+
     def test_failed_job_keeps_account_and_durations(self):
         with patch.object(app.engine,'generate',side_effect=app.MuseModelRefusalError('只有文字，无媒体')):
             result=asyncio.run(app.create_video(app.VideoRequest(prompt='x')))

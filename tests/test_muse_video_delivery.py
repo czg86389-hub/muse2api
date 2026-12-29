@@ -33,7 +33,7 @@ for name, connecting, hydrated, disabled, expected in (
 with tempfile.TemporaryDirectory() as profile:
     engine = engine_module.MuseEngine(SimpleNamespace(profile_dir=profile, login_wait=2))
     clock = [0.0]
-    engine_module.time = SimpleNamespace(time=lambda: clock[0], sleep=lambda n: clock.__setitem__(0, clock[0] + n))
+    engine_module.time = SimpleNamespace(monotonic=lambda: clock[0], sleep=lambda n: clock.__setitem__(0, clock[0] + n))
     engine.page = SimpleNamespace(js=lambda _: json.dumps({
         "cnt": 0, "txt": "", "stop": True, "tail": "Still sending"}))
     engine.attachments = lambda: []
@@ -53,6 +53,7 @@ class FakeClock:
         self.now = 0.0
     def time(self):
         return self.now
+    monotonic = time
     def sleep(self, seconds):
         self.now += seconds
 

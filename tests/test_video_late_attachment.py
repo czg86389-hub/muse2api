@@ -50,7 +50,7 @@ def scenario(source, text, ready_at=25, timeout=90, later_text=None, stop_until=
     clock = SimpleNamespace(now=0.0)
     def sleep(seconds):
         clock.now += seconds
-    scope["time"] = SimpleNamespace(time=lambda: clock.now, sleep=sleep)
+    scope["time"] = SimpleNamespace(time=lambda: clock.now, monotonic=lambda: clock.now, sleep=sleep)
     waiter = scope["Waiter"]()
     def state(_script):
         current = later_text[1] if later_text and clock.now >= later_text[0] else text
@@ -73,7 +73,7 @@ def scenario(source, text, ready_at=25, timeout=90, later_text=None, stop_until=
     # 2026-12-13 起聊天里视频只画封面：查看器给出真源才算命中；助手只回文字并给出
     # 通道选项时由 _click_builtin_option 兜底（这里用桩记录调用次数）。
     option_calls = []
-    waiter._open_video_viewer = lambda poster: viewer
+    waiter._open_video_viewer = lambda poster, timeout, stop_event: viewer
     def click_option():
         option_calls.append(clock.now)
         return option_click
@@ -192,16 +192,14 @@ def main():
             assert item["outcome"] == "video", (name, item)
             assert item["elapsed"] >= int(name.rsplit("_", 1)[1]), (name, item)
         elif name in ("claim_no_attachment", "deliverable_no_attachment", "first_frame_no_attachment"):
-            # Completion claim with no video card after 30s grace window raises retryable MuseGenerationError
-            assert item["outcome"] == "MuseGenerationError", (name, item)
-            assert 30 <= item["elapsed"] < 35, (name, item)
+            assert item["outcome"] == "timeout" and item["elapsed"] == 90, (name, item)
         elif name in ("claim_only_cover", "cover_viewer_unavailable"):
             assert item["outcome"] == "timeout" and 45 <= item["elapsed"] < 46, (name, item)
         elif name == "cover_viewer_resolved":
             assert item["outcome"] == "video" and item["vSrc"] == "blob:viewer", (name, item)
         elif name == "builtin_option_clicked":
-            # 桩里助手永远不回应，所以会点到上限 3 次；真实页面点一次助手就会接着生成
-            assert item["option_calls"] == 3, (name, item)
+            # 点击成功但回显延迟时不重复提交。
+            assert item["option_calls"] == 1, (name, item)
         elif name == "builtin_option_absent":
             # 没有可点的选项时只做有限次探测（每 3 秒一次），不能每轮都查
             assert 1 <= item["option_calls"] <= 4, (name, item)
