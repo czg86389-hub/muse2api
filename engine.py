@@ -1142,6 +1142,11 @@ class MuseEngine:
             time.sleep(0.1)
         return False
 
+    _RESET_NAV_OLD_DOC_GRACE = 2.5
+    _RESET_NAV_WAIT = 15.0
+    _SEND_TEXTAREA_WAIT = 12.0
+    _SEND_TEXTAREA_POLL = 0.2
+
     def reset_thread(self, for_chat: bool = False):
         """关闭残留弹窗并确保处于干净会话且 WebSocket 已就绪。
         对于纯文本对话（for_chat=True），若当前热页面无附件、无卡死且气泡数较少，直接复用现有热连接以实现 2s 级秒回。"""
@@ -1177,18 +1182,43 @@ class MuseEngine:
                 return (window.location.pathname !== '/thread/new') || bubbleCount > 0;
             })(%s)""" % ("true" if for_chat else "false"))
             if needs_nav:
+                # 在旧文档写入一次性标记，避免异步 Page.navigate 尚未卸载旧 DOM 时误判为新页面已就绪
+                nav_token = f"m2a_nav_{time.time_ns()}"
+                try:
+                    self.page.js("window.__m2a_reset_nav_token = %s; true" % json.dumps(nav_token))
+                except Exception:
+                    nav_token = ""
                 self.page.send("Page.navigate", {"url": "https://muse.ai/thread/new"})
-                t_end = time.time() + 10.0
+                now = time.time()
+                old_doc_deadline = now + self._RESET_NAV_OLD_DOC_GRACE
+                t_end = now + self._RESET_NAV_WAIT
                 while time.time() < t_end:
-                    time.sleep(0.08)
-                    ready = self.page.js("""(function(){
-                        return document.readyState === 'complete'
-                            && !!document.querySelector('textarea')
-                            && document.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]').length === 0;
-                    })()""")
-                    if ready:
+                    time.sleep(0.1)
+                    try:
+                        st = self.page.js("""(function(oldTok){
+                            if (oldTok && window.__m2a_reset_nav_token === oldTok) return 'old-doc';
+                            if (document.readyState !== 'complete') return 'loading';
+                            if (!document.querySelector('textarea')) return 'no-ta';
+                            if (document.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]').length !== 0) return 'has-bubbles';
+                            return 'ready';
+                        })(%s)""" % json.dumps(nav_token))
+                    except Exception:
+                        continue
+                    if st == "old-doc":
+                        if time.time() >= old_doc_deadline:
+                            try:
+                                self.page.js("delete window.__m2a_reset_nav_token; true")
+                            except Exception:
+                                pass
+                            nav_token = ""
+                        continue
+                    if st == "ready":
                         break
-                self._wait_ws_ready(self.page, timeout=12.0)
+                self._wait_ws_ready(self.page, timeout=15.0)
+            else:
+                # 即使无需跳转，关闭残留弹窗或 React 重渲染也可能导致 textarea 瞬时不可用
+                if not self.page.js("!!document.querySelector('textarea')"):
+                    self._wait_ws_ready(self.page, timeout=10.0)
         except Exception:
             pass
 
@@ -1569,28 +1599,44 @@ class MuseEngine:
         "b.click();return 'clicked';})()"
     )
 
-    def _send(self, prompt: str):
-        # 1. 确保 textarea 滚动到视口中央并获得真实焦点
-        try:
-            self.page.js("""(function(){
-                var ta = document.querySelector('textarea');
-                if (ta) {
-                    ta.scrollIntoView({block: 'center', inline: 'nearest'});
-                    ta.focus();
-                }
-            })()""")
-        except Exception:
-            pass
-        time.sleep(0.1)
+    _VISIBLE_TEXTAREA_EXPR = (
+        "(function(){var list=document.querySelectorAll('textarea');"
+        "for(var i=0;i<list.length;i++){var t=list[i];var r=t.getBoundingClientRect();"
+        "if(r.width>0&&r.height>0&&!t.disabled)return t;}"
+        "return null;})()"
+    )
 
-        rect = self.page.js(
-            "(function(){var t=document.querySelector('textarea');if(!t)return null;"
+    def _wait_textarea_rect(self, timeout: float | None = None) -> dict | None:
+        """轮询等待可见且可用的聊天输入框挂载，避免页面切换/React 重渲染空窗期直接报错。"""
+        wait_s = self._SEND_TEXTAREA_WAIT if timeout is None else max(0.0, float(timeout))
+        deadline = time.time() + wait_s
+        query_js = (
+            "(function(){var t=" + self._VISIBLE_TEXTAREA_EXPR + ";"
+            "if(!t)return null;"
+            "t.scrollIntoView({block:'center',inline:'nearest'});"
+            "t.focus();"
             "var r=t.getBoundingClientRect();"
+            "if(r.width<=0||r.height<=0)return null;"
             "return JSON.stringify({x:Math.round(r.left+r.width/2),"
-            "y:Math.round(r.top+r.height/2)});})()")
-        if not rect:
+            "y:Math.round(r.top+r.height/2)});})()"
+        )
+        while True:
+            try:
+                rect = self.page.js(query_js)
+                if rect:
+                    return json.loads(rect)
+            except Exception:
+                pass
+            if time.time() >= deadline:
+                return None
+            time.sleep(self._SEND_TEXTAREA_POLL)
+
+    def _send(self, prompt: str):
+        # 1. 等待可见 textarea 挂载、滚动到视口中央并获得真实焦点
+        c = self._wait_textarea_rect()
+        if not c:
             raise MuseGenerationError("找不到聊天输入框；请检查页面加载、服务器网络和账号代理，未确认会话失效")
-        c = json.loads(rect)
+        time.sleep(0.1)
         for t in ("mousePressed", "mouseReleased"):
             self.page.send("Input.dispatchMouseEvent",
                            {"type": t, "x": c["x"], "y": c["y"],
@@ -1600,7 +1646,7 @@ class MuseEngine:
         # 触发 React 18 原型 setter 以及 input/change 事件以同步发送按钮状态
         # （对于 DeepSeek/Codex 等 100KB+ 超长上下文，直接走原型 setter 仅需 <1s，避免 Input.insertText 逐字注入卡死）
         _SETTER_JS = (
-            "(function(t){var ta=document.querySelector('textarea');"
+            "(function(t){var ta=" + self._VISIBLE_TEXTAREA_EXPR + "||document.querySelector('textarea');"
             "if(!ta) return 0;"
             "ta.focus();"
             "var s=Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set;"
