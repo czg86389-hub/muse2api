@@ -1483,6 +1483,7 @@ class MuseEngine:
         "  var primary = isVid ? (v || img) : (img || v);"
         "  var src = primary ? (primary.currentSrc || primary.src || '') : '';"
         "  var wrap = el.querySelector('[data-hatch-video-wrapper]');"
+        "  if(!src && wrap && img) src = img.currentSrc || img.src || '';"
         "  var isPresentation = (tid || '').indexOf('hatch-chat-attachment-presentation-') === 0;"
         "  if(!src && !isPresentation) return;"
         "  if(src && seen.has(src)) return;"
@@ -1762,6 +1763,10 @@ class MuseEngine:
                 if ((a.get("vSrc") if expect == "video" else None) or a.get("src") or "") not in baseline_sources
             ]
             att = (unseen_atts[-1] if unseen_atts else matching_atts[-1]) if matching_atts else None
+            if expect == "video":
+                # A later placeholder can coexist with a complete video in the same turn.
+                att = next((a for a in reversed(unseen_atts) if a.get("vSrc") or
+                            (a.get("src") or "").endswith((".mp4", ".webm", ".mov"))), att)
             if att:
                 src = att.get("src") or ""
                 v_src = att.get("vSrc") or ""
@@ -1994,7 +1999,8 @@ class MuseEngine:
         var s=v.currentSrc||v.src||'';
         if(!s||stale.indexOf(s)!==-1) return;
         // 只认查看器对话框里的视频：聊天缩略图和侧栏历史预览里的 <video> 都不算
-        if(!v.closest('[role=dialog],[aria-modal=true]')) return;
+        if(!v.closest('[role=dialog],[aria-modal=true],[data-hatch-media-lightbox]')) return;
+        if(!v.getClientRects().length || getComputedStyle(v).visibility !== 'visible') return;
         if(!(v.videoWidth>0)||!(v.videoHeight>0)) return;
         if(!(v.duration>0)||!isFinite(v.duration)) return;
         var area=v.videoWidth*v.videoHeight;
@@ -2004,7 +2010,7 @@ class MuseEngine:
     })(%s)"""
     _DIALOG_VIDEO_SRCS_JS = (
         "JSON.stringify([].slice.call(document.querySelectorAll("
-        "'[role=dialog] video,[aria-modal=true] video')).map(function(v){"
+        "'[role=dialog] video,[aria-modal=true] video,[data-hatch-media-lightbox] video')).map(function(v){"
         "return v.currentSrc||v.src||'';}))"
     )
 
@@ -2017,7 +2023,8 @@ class MuseEngine:
             stale_raw = self.page.js(self._DIALOG_VIDEO_SRCS_JS)
             stale = json.loads(stale_raw) if stale_raw else []
         except Exception:  # noqa: BLE001
-            stale = []
+            return None
+        stale.append(poster_src)
         try:
             opened = self.page.js(self._OPEN_VIDEO_VIEWER_JS % json.dumps(poster_src))
         except Exception as exc:  # noqa: BLE001
@@ -2035,6 +2042,7 @@ class MuseEngine:
             except Exception:  # noqa: BLE001
                 cur = None
             if not cur:
+                best, stable = None, 0
                 continue
             if best and cur["src"] == best["src"]:
                 stable += 1
@@ -2042,7 +2050,7 @@ class MuseEngine:
                 best, stable = cur, 0
             if stable >= 2:     # 同一个视频源稳定出现约 1 秒：已可取回
                 break
-        if not best:
+        if stable < 2:
             self._close_viewer()
             log.warning("查看器里没有出现可播放的视频，继续等待")
             return None

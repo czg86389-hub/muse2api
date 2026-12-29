@@ -124,5 +124,34 @@ with tempfile.TemporaryDirectory(prefix='muse-send-test-', dir=Path.home()) as h
         result = engine._wait_attachment("", 8, "video")
         assert result and result["vSrc"] == "blob:fixture-video", result
         print("PASS: a file preview and blank video card are not delivered before the video source")
+
+        # A newer poster must not shadow an already playable result.
+        page.js("""document.body.innerHTML =
+            '<div data-testid="hatch-chat-attachment-presentation-video">' +
+            '<video preload="none" src="blob:ready"></video></div>' +
+            '<div data-testid="hatch-chat-attachment-presentation-video">' +
+            '<div data-hatch-video-wrapper><img src="data:,cover"></div></div>'""")
+        result = engine._wait_attachment("", 3, "video")
+        assert result and result["vSrc"] == "blob:ready", result
+
+        # A pre-mounted video without a source still needs its poster to open the viewer.
+        page.js("""document.body.innerHTML =
+            '<div data-testid="hatch-chat-attachment-presentation-video">' +
+            '<button data-hatch-video-wrapper><video></video><img src="data:,cover"></button></div>'""")
+        card = engine.attachments()[0]
+        assert card["src"] == "data:,cover" and not card["vSrc"], card
+
+        page.js("""document.body.innerHTML =
+            '<div role="dialog" hidden><video src="blob:hidden"></video></div>' +
+            '<div data-hatch-media-lightbox><video src="blob:fresh"></video></div>';
+            for (const v of document.querySelectorAll('video')) {
+                Object.defineProperties(v, {
+                    videoWidth: {value: 640}, videoHeight: {value: 360}, duration: {value: 5}
+                });
+            }""")
+        assert json.loads(page.js(engine._VIEWER_VIDEO_JS % '[]'))['src'] == 'blob:fresh'
+        stale = page.js(engine._DIALOG_VIDEO_SRCS_JS)
+        assert json.loads(page.js(engine._VIEWER_VIDEO_JS % stale)) is None
+        print('PASS: direct video, empty source, visible lightbox and stale viewer exclusion')
     finally:
         engine.stop()
