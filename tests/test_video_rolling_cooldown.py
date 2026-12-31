@@ -253,4 +253,94 @@ with tempfile.TemporaryDirectory() as home:
     until_snap = app.store.mark_video_cooldown(a1["id"], msg_102, mode="quota")
     assert abs(until_snap - int(future_dt.timestamp())) <= 5, (until_snap, int(future_dt.timestamp()))
     print("PASS: Issue #102 video_daily_budget_exhausted weekly detection and PR #101 weekly_reset timestamp")
+
+    # 11. Issue #124: hourly video limit & Chinese 「生成限额已达到」 phrasing (hourly + 7-day),
+    #     negation guards, 1-hour cooldown, startup seeding, and intra-task failover.
+    msg_hourly_1 = (
+        "未能生成：内置视频通道最近一小时的生成限额已达到，没有成品可交付，本轮未重试。"
+        " 原始 brief 已保存，限额恢复后可直接重跑，无需重新提供。"
+    )
+    msg_hourly_2 = "yb-P01.mp4 这次没能生成：内置通道提示已达到最近一小时的视频生成上限，所以暂时没有成品文件。"
+    msg_hourly_en = "Your hourly video generation limit has been reached. Please try again later."
+    msg_weekly_xian_e = (
+        "yb-P16.mp4 未能生成：内置视频通道近 7 天的生成限额已达到，没有成品可交付，本轮未重试。"
+        " 参考图和完整 brief 已保存，限额恢复后可直接重跑，无需重新上传。"
+    )
+    for txt in (msg_hourly_1, msg_hourly_2, msg_hourly_en):
+        assert is_quota(txt), f"should detect hourly quota: {txt}"
+        assert not app.MuseEngine._QUOTA_EXHAUSTED_WEEKLY_RE.search(txt), f"hourly must not match weekly: {txt}"
+        assert app.store.is_hourly_video_quota_reason(txt), f"store must classify as hourly: {txt}"
+        assert not app.store.is_weekly_video_quota_reason(txt), f"store must not classify hourly as weekly: {txt}"
+        assert not is_pending(txt), f"hourly limit must not be pending: {txt}"
+
+    assert is_quota(msg_weekly_xian_e), "7-day 「生成限额已达到」 must be detected as quota exhaustion"
+    assert app.MuseEngine._QUOTA_EXHAUSTED_WEEKLY_RE.search(msg_weekly_xian_e), (
+        "7-day 「生成限额已达到」 must match weekly quota regex"
+    )
+    assert app.store.is_weekly_video_quota_reason(msg_weekly_xian_e)
+    assert not app.store.is_hourly_video_quota_reason(msg_weekly_xian_e)
+
+    # Guard against false positives on negations, recovery notices, and non-1h windows.
+    for non_quota in (
+        "内置视频通道最近一小时的生成限额尚未达到",
+        "最近一小时的视频限额已恢复，可以继续生成。",
+        "最近一小时的视频限额已达到？",
+        "You have not reached your hourly video generation limit.",
+        "Your hourly video limit has reset.",
+        "已开始使用内置视频通道生成，预计 1 小时内交付。",
+    ):
+        assert not is_quota(non_quota), f"false positive on non-quota text: {non_quota}"
+    assert not app.store.is_hourly_video_quota_reason("滚动 24 小时视频额度已耗尽")
+    assert not app.store.is_hourly_video_quota_reason("最近 21 小时视频额度已耗尽")
+
+    # Hourly cooldown lasts ~1 hour (not 2-6h 24h-quota escalation) and labels 「小时额度冷却」.
+    for a in app.store.accounts:
+        app.store.clear_video_cooldown(a["id"])
+        a["quota"] = {}
+        a["video_timestamps"] = []
+    until_h = app.store.mark_video_cooldown(a1["id"], msg_hourly_1, mode="quota")
+    delta_h = until_h - int(time.time())
+    assert 3570 <= delta_h <= 3630, f"expected ~1h hourly cooldown, got {delta_h}s"
+    assert "小时额度冷却" in (app.store.get_account(a1["id"]).get("note") or "")
+
+    # Startup seeding restores 1h cooldown anchored at failure timestamp.
+    app.store.clear_video_cooldown(a2["id"])
+    a2_obj = app.store.get_account(a2["id"])
+    a2_obj["video_cooldown_cleared_at"] = 0
+    fts_recent = int(time.time()) - 1200
+    app.store.tasks = {
+        "t_hourly_fail": {
+            "kind": "video", "account": a2["id"], "status": "failed",
+            "created_at": fts_recent - 60, "updated_at": fts_recent,
+            "error": f"账号视频/媒体额度已耗尽: {msg_hourly_1}",
+        },
+    }
+    app.store.seed_video_history_from_tasks()
+    rem_h = a2_obj["video_cooldown_until"] - int(time.time())
+    assert 2350 <= rem_h <= 2450, f"expected ~40m remaining on seeded 1h cooldown, got {rem_h}s"
+    assert "小时额度冷却" in (a2_obj.get("note") or "")
+
+    # End-to-end intra-task failover on hourly quota error.
+    for idx, acc in enumerate((a1_ref, a2_ref, a3_ref), 1):
+        app.store.clear_video_cooldown(acc["id"])
+        acc["last_used"] = float(idx)
+    h_calls = []
+
+    def hourly_then_ok(cookies, prompt, **kwargs):
+        sess = cookies["hatch_sess"]
+        h_calls.append(sess)
+        if sess == "one":
+            raise app.MuseQuotaExhaustedError(f"账号视频/媒体额度已耗尽: {msg_hourly_1}")
+        return {"filename": f"{sess}_ok.mp4", "size": 99, "kind": "video"}
+
+    with patch.object(app, "_renew_and_persist", side_effect=lambda ident, **_: app.store.get_account(ident)), \
+         patch.object(app.engine, "start"), patch.object(app.engine, "reset_thread"), \
+         patch.object(app.engine, "close_current_page"), \
+         patch.object(app.engine, "generate", side_effect=hourly_then_ok):
+        res_h, winner_h = app._run_generation_locked("video prompt", "video", 120,
+                                                     deadline=app.time.monotonic() + 120)
+    assert res_h["filename"] == "two_ok.mp4" and winner_h == a2["id"], (res_h, winner_h)
+    assert h_calls == ["one", "two"], h_calls
+    assert "小时额度冷却" in (app.store.get_account(a1["id"]).get("note") or "")
+    print("PASS: Issue #124 hourly & 7-day 限额 detection, 1h cooldown, seeding, and failover")
 print("ALL VIDEO ROLLING COOLDOWN TESTS PASSED!")

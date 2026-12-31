@@ -240,6 +240,7 @@ class Store:
             return len(self.accounts) != n
 
     VIDEO_WINDOW_SEC = 86400
+    VIDEO_HOURLY_COOLDOWN_SEC = 3600     # 命中最近 1 小时视频限额时冷却 1 小时
     VIDEO_WEEKLY_COOLDOWN_SEC = 7 * 86400  # 命中过去/最近 7 天视频额度上限时冷却 7 天
     VIDEO_REGION_COOLDOWN_SEC = 12 * 3600  # 命中账号/出口地区不支持视频生成时冷却 12 小时（改代理自动解除）
     VIDEO_QUOTA_MIN_COOLDOWN = 1800      # 至少冷却 30 分钟
@@ -253,8 +254,13 @@ class Store:
         r"(?:past|last|rolling)\s*7\s*days?|\b7[\s-]*days?\b|\bweekly\b",
         re.I,
     )
+    _HOURLY_QUOTA_RE = re.compile(
+        r"(?:每小?时|(?:过去|最近|近|滚动)\s*(?<![0-9])[1一]\s*个?小时)|"
+        r"\b(?:past|last|rolling)\s*(?:(?:1|one)\s*)?hours?\b|\bhourly\b",
+        re.I,
+    )
     _QUOTA_TEXT_RE = re.compile(
-        r"额度已达|达(?:到)?[^。！？!?\n]{0,16}上限|额度[^。！？!?\n]{0,12}(?:耗尽|用完|用尽|上限|已满|不足)|"
+        r"额度已达|达(?:到)?[^。！？!?\n]{0,16}(?:上限|限额)|(?:额度|限额)[^。！？!?\n]{0,12}(?:耗尽|用完|用尽|上限|已达(?:到)?|已满|不足)|"
         r"限额|耗尽|用完|budget_exhausted|limit\s*(?:reached|已用完|用完)|quota\s*(?:exhausted|exceeded|reached)",
         re.I,
     )
@@ -262,6 +268,10 @@ class Store:
     @classmethod
     def is_weekly_video_quota_reason(cls, reason: str) -> bool:
         return bool(reason and cls._WEEKLY_QUOTA_RE.search(reason))
+
+    @classmethod
+    def is_hourly_video_quota_reason(cls, reason: str) -> bool:
+        return bool(reason and cls._HOURLY_QUOTA_RE.search(reason) and not cls._WEEKLY_QUOTA_RE.search(reason))
 
     _REGION_VIDEO_RE = re.compile(
         r"(?:国家|(?:所在|当前)[^。！？!?\n]{0,8}地区)[^。！？!?\n]{0,28}(?:不支持|不提供|不可用|暂不支持|未开放|无法使用)|"
@@ -369,6 +379,9 @@ class Store:
                 rolling_wake = (min(vts) + self.VIDEO_WINDOW_SEC + self.VIDEO_QUOTA_BUFFER_SEC) if vts else 0
 
                 is_weekly = (mode == "weekly") or (mode == "quota" and self.is_weekly_video_quota_reason(reason))
+                is_hourly = (not is_weekly) and (
+                    mode == "hourly" or (mode == "quota" and self.is_hourly_video_quota_reason(reason))
+                )
                 if mode == "region":
                     until = now + self.VIDEO_REGION_COOLDOWN_SEC
                 elif is_weekly:
@@ -380,6 +393,10 @@ class Store:
                                     min(reset_ts, now + self.VIDEO_WEEKLY_COOLDOWN_SEC))
                     else:
                         until = now + self.VIDEO_WEEKLY_COOLDOWN_SEC
+                elif is_hourly:
+                    streak = int(a.get("video_quota_streak") or 0) + 1
+                    a["video_quota_streak"] = streak
+                    until = now + self.VIDEO_HOURLY_COOLDOWN_SEC
                 elif mode == "quota":
                     streak = int(a.get("video_quota_streak") or 0) + 1
                     a["video_quota_streak"] = streak
@@ -408,6 +425,8 @@ class Store:
                     tag = "地区受限冷却"
                 elif is_weekly:
                     tag = "7天额度冷却"
+                elif is_hourly:
+                    tag = "小时额度冷却"
                 elif mode == "quota":
                     tag = "额度冷却"
                 else:
@@ -513,7 +532,18 @@ class Store:
                             cur_until = int(until)
                             changed = True
                     elif now - fts <= 6 * 3600 and fts > cleared_at and cur_until <= now:
-                        if is_quota or is_hi_timeout:
+                        is_hourly = is_quota and not is_weekly and self.is_hourly_video_quota_reason(err_txt)
+                        if is_hourly:
+                            until = fts + self.VIDEO_HOURLY_COOLDOWN_SEC
+                            if until > now:
+                                a["video_cooldown_until"] = int(until)
+                                a["video_cooldown_reason"] = err_txt[:200]
+                                a["video_quota_streak"] = max(1, int(a.get("video_quota_streak") or 0))
+                                wake_str = self.format_cooldown_wake(int(until), now)
+                                a["note"] = f"⏳ 视频小时额度冷却至 {wake_str}（24h已出 {len(merged)} 条）: {err_txt[:130]}"
+                                cur_until = int(until)
+                                changed = True
+                        elif is_quota or is_hi_timeout:
                             rolling_wake = (min(merged) + self.VIDEO_WINDOW_SEC + self.VIDEO_QUOTA_BUFFER_SEC) if merged else 0
                             until = max(now + self.VIDEO_QUOTA_MIN_COOLDOWN,
                                         min(rolling_wake, now + self.VIDEO_QUOTA_MAX_COOLDOWN)) if rolling_wake > now else (fts + 2 * 3600)

@@ -79,6 +79,7 @@ log = logging.getLogger("muse2api")
 BUSY_RETRIES = max(0, int(os.environ.get("MUSE2API_BUSY_RETRIES", "3")))
 QUOTA_RETRIES = max(1, int(os.environ.get("MUSE2API_QUOTA_RETRIES", "4")))
 DELIVERY_RETRIES = max(0, int(os.environ.get("MUSE2API_DELIVERY_RETRIES", "1")))
+AUTH_RETRIES = max(0, int(os.environ.get("MUSE2API_AUTH_RETRIES", "2")))
 BUSY_RETRY_DELAY = max(0.0, float(os.environ.get("MUSE2API_BUSY_RETRY_DELAY", "20")))
 BUSY_RETRY_MIN_REMAINING = max(0.0, float(os.environ.get("MUSE2API_BUSY_RETRY_MIN_REMAINING", "180")))
 # While muse.ai is overloaded a failed video turn costs 6-7 minutes before it says so.
@@ -247,8 +248,11 @@ class AccountPoolManager:
                 live = [a for a in self.store.accounts if a.get("enabled", True) and a.get("cookies")]
                 if not live:
                     raise MuseAuthError("没有可用账号，请先在管理页面导入 cookie")
-                # Busy leases may free up; IDs excluded for this attempt never will.
-                if not account_id and extra and all(a["id"] in extra for a in live):
+                # Busy leases may free up; IDs excluded for this attempt or marked invalid never will.
+                if not account_id and extra and all(
+                    (a["id"] in extra or (kind == "video" and a.get("ok") is False))
+                    for a in live
+                ):
                     raise MuseGenerationError("本次任务没有其他可用账号")
                 if not account_id and kind == "video" and not self.store.has_non_cooling_video_account(extra):
                     earliest = self.store.earliest_video_cooldown(extra)
@@ -531,7 +535,12 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                         ACCOUNT_POOL.release(leased_id)
                         leased_id = None
                     try:
-                        alt = ACCOUNT_POOL.acquire(rotate=True, force_rotate=True, timeout=timeout)
+                        alt = ACCOUNT_POOL.acquire(
+                            rotate=True,
+                            force_rotate=True,
+                            extra_exclude={cur_id} if cur_id else None,
+                            timeout=timeout,
+                        )
                     except Exception:
                         break
                     if not alt or alt["id"] == cur_id:
@@ -1589,15 +1598,17 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
             on_acquired()
         # Two attempts for ordinary failures; quota exhaustion gets up to QUOTA_RETRIES
         # instant failovers onto fresh accounts; unacknowledged gateway delivery gets
-        # DELIVERY_RETRIES extra failover preferring a different proxy exit; global 503
-        # gets BUSY_RETRIES after a pause.
-        attempt_limit, busy_used, quota_used, delivery_used, attempt, first_busy = 2, 0, 0, 0, -1, None
+        # DELIVERY_RETRIES extra failover preferring a different proxy exit; fast auth /
+        # disabled-workspace failures get AUTH_RETRIES instant skips; global 503 gets
+        # BUSY_RETRIES after a pause.
+        attempt_limit, busy_used, quota_used, delivery_used, auth_used, attempt, first_busy = 2, 0, 0, 0, 0, -1, None
         while True:
             attempt += 1
             busy = isinstance(last_exc, MuseServiceBusyError)
             quota_hit = isinstance(last_exc, MuseQuotaExhaustedError)
             region_hit = (not account_id) and _is_region_video_refusal(last_exc, kind)
             delivery_hit = isinstance(last_exc, MuseDeliveryError)
+            auth_hit = isinstance(last_exc, MuseAuthError)
             if busy:
                 first_busy = first_busy or last_exc
             if busy and busy_used < BUSY_RETRIES:
@@ -1608,6 +1619,9 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 attempt_limit += 1
             if delivery_hit and not account_id and delivery_used < DELIVERY_RETRIES:
                 delivery_used += 1
+                attempt_limit += 1
+            if auth_hit and not account_id and auth_used < AUTH_RETRIES:
+                auth_used += 1
                 attempt_limit += 1
             if attempt >= attempt_limit:
                 break
@@ -1654,6 +1668,9 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                              old_id, cur_acc["id"])
                 elif delivery_hit:
                     log.info("【送达换号】原账号 %s 未确认送达，已切换新账号 %s（优先避开同代理出口）继续生成",
+                             old_id, cur_acc["id"])
+                elif auth_hit:
+                    log.info("【异常换号】原账号 %s 会话或工作区不可用，已切换新账号 %s 继续生成",
                              old_id, cur_acc["id"])
             _generation_callback(on_account, cur_acc["id"], attempt + 1)
             try:
@@ -1722,10 +1739,13 @@ def _record_generation_failure(cur_acc: dict, exc: Exception, kind: str = "video
         return exc
     if isinstance(exc, MuseQuotaExhaustedError):
         if kind == "video":
-            weekly = str(exc).startswith("视频周额度已耗尽") or store.is_weekly_video_quota_reason(str(exc))
-            until = store.mark_video_cooldown(cur_acc["id"], str(exc), mode="weekly" if weekly else "quota")
+            msg = str(exc)
+            weekly = msg.startswith("视频周额度已耗尽") or store.is_weekly_video_quota_reason(msg)
+            hourly = (not weekly) and store.is_hourly_video_quota_reason(msg)
+            mode = "weekly" if weekly else ("hourly" if hourly else "quota")
+            until = store.mark_video_cooldown(cur_acc["id"], msg, mode=mode)
             wake_str = store.format_cooldown_wake(until)
-            kind_label = "7天" if weekly else "24h"
+            kind_label = "7天" if weekly else ("1h" if hourly else "24h")
             log.warning("【额度冷却】账号 %s 触发 %s 视频额度上限，已自动冷却至 %s",
                         cur_acc["id"], kind_label, wake_str)
         else:
