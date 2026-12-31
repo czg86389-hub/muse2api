@@ -1300,7 +1300,7 @@ class MuseEngine:
         if "connecting..." in body:
             raise MuseGenerationError("页面网关连接超时 (Connecting...)，正在自动切换账号")
         if self._page_disabled_workspace(body):
-            raise MuseAuthError("账号工作区已被 muse.ai 停用 (To use Muse again)，请在官网查看账号状态")
+            raise MuseAuthError("账号工作区已被 muse.ai 停用 (Muse is disconnected)，请在官网查看账号状态")
         # Distinguish an expired session from a page that never became ready.
         if re.search(r"log in|sign in|create an account|登录|use another account", body):
             raise MuseAuthError("此账号的 Muse 页面要求重新登录，无法据此判断是否受限；"
@@ -1308,13 +1308,18 @@ class MuseEngine:
         raise MuseGenerationError("muse.ai 页面加载超时（未出现聊天输入框），请检查服务器网络后重试；未确认会话失效")
 
     def _page_disabled_workspace(self, body: str | None = None) -> bool:
-        """检测页面是否显示 Muse 停用工作区提示（To use Muse again）。"""
+        """检测页面是否显示 Muse 停用工作区提示（Muse is disconnected / To use Muse again）。"""
         if body is None:
             try:
                 body = self.page.js("document.body ? document.body.innerText.slice(0,1200) : ''") or ""
             except Exception:
                 body = ""
-        return "to use muse again" in body.lower()
+        low = body.lower()
+        return (
+            "muse is disconnected" in low
+            or "we disconnected muse" in low
+            or "to use muse again" in low
+        )
 
     def close_current_page(self):
         """显式释放当前线程所持有的页面和隔离上下文。"""
@@ -1603,7 +1608,7 @@ class MuseEngine:
             "y:Math.round(r.top+r.height/2)});})()")
         if not rect:
             if self._page_disabled_workspace():
-                raise MuseAuthError("账号工作区已被 muse.ai 停用 (To use Muse again)，请在官网查看账号状态")
+                raise MuseAuthError("账号工作区已被 muse.ai 停用 (Muse is disconnected)，请在官网查看账号状态")
             raise MuseGenerationError("找不到聊天输入框；请检查页面加载、服务器网络和账号代理，未确认会话失效")
         c = json.loads(rect)
         for t in ("mousePressed", "mouseReleased"):
@@ -2903,7 +2908,7 @@ class MuseEngine:
         object_id = (res.get("result", {}).get("result", {}) or {}).get("objectId")
         if not object_id:
             if self._page_disabled_workspace():
-                raise MuseAuthError("账号工作区已被 muse.ai 停用 (To use Muse again)，请在官网查看账号状态")
+                raise MuseAuthError("账号工作区已被 muse.ai 停用 (Muse is disconnected)，请在官网查看账号状态")
             raise MuseGenerationError("找不到上传控件，已停止生成")
         self.page.send("DOM.setFileInputFiles",
                        {"files": paths, "objectId": object_id}, timeout=60)

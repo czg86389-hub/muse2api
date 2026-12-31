@@ -54,7 +54,7 @@ with tempfile.TemporaryDirectory() as home:
     eng = app.MuseEngine(SimpleNamespace(profile_dir=home, login_wait=0))
 
     disabled_page = SimpleNamespace(
-        js=lambda script: "To use Muse again" if "innerText" in script else None,
+        js=lambda script: "Muse is disconnected\nWe disconnected Muse to protect your information." if "innerText" in script else None,
         send=lambda *a, **k: {"result": {"result": {}}},
         close=lambda: None,
     )
@@ -63,22 +63,27 @@ with tempfile.TemporaryDirectory() as home:
          patch("requests.get", return_value=assigned_ok):
         try:
             eng.ensure_page({"hatch_sess": "dis"})
-            raise AssertionError("expected MuseAuthError in ensure_page for To use Muse again")
+            raise AssertionError("expected MuseAuthError in ensure_page for Muse is disconnected")
         except app.MuseAuthError as exc:
-            assert "To use Muse again" in str(exc), str(exc)
+            assert "停用" in str(exc), str(exc)
 
-    eng.page = disabled_page
+    eng.page = SimpleNamespace(
+        js=lambda script: "To use Muse again" if "innerText" in script else None,
+        send=lambda *a, **k: {"result": {"result": {}}},
+        close=lambda: None,
+    )
     try:
         eng._send("hello")
         raise AssertionError("expected MuseAuthError in _send for To use Muse again")
     except app.MuseAuthError as exc:
-        assert "To use Muse again" in str(exc), str(exc)
+        assert "停用" in str(exc), str(exc)
 
+    eng.page = disabled_page
     try:
         eng._set_input_files(["/tmp/nonexistent.png"])
-        raise AssertionError("expected MuseAuthError in _set_input_files for To use Muse again")
+        raise AssertionError("expected MuseAuthError in _set_input_files for Muse is disconnected")
     except app.MuseAuthError as exc:
-        assert "To use Muse again" in str(exc), str(exc)
+        assert "停用" in str(exc), str(exc)
 
     plain_missing_page = SimpleNamespace(
         js=lambda script: "Show in library" if "innerText" in script else None,
