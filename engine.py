@@ -991,6 +991,8 @@ class MuseEngine:
                     cur_cookies, cur_exp, rotated)
             vm_id = sj.get("vm_id")
             vm_state = sj.get("vm_state")
+            if vm_state == "DISABLED":
+                raise MuseAuthError("账号工作区已被 muse.ai 停用 (VM: DISABLED)，请在官网查看账号状态")
             wake_ok = False
             wake_requested = False
             if wake_vm and vm_id and vm_state != "DISABLED":
@@ -1297,11 +1299,27 @@ class MuseEngine:
             raise MuseProxyError("账号代理浏览器连接失败，请检查节点或认证；未回退直连")
         if "connecting..." in body:
             raise MuseGenerationError("页面网关连接超时 (Connecting...)，正在自动切换账号")
+        if self._page_disabled_workspace(body):
+            raise MuseAuthError("账号工作区已被 muse.ai 停用 (Muse is disconnected)，请在官网查看账号状态")
         # Distinguish an expired session from a page that never became ready.
         if re.search(r"log in|sign in|create an account|登录|use another account", body):
             raise MuseAuthError("此账号的 Muse 页面要求重新登录，无法据此判断是否受限；"
                                 "请用浏览器扩展重新导入 cookie")
         raise MuseGenerationError("muse.ai 页面加载超时（未出现聊天输入框），请检查服务器网络后重试；未确认会话失效")
+
+    def _page_disabled_workspace(self, body: str | None = None) -> bool:
+        """检测页面是否显示 Muse 停用工作区提示（Muse is disconnected / To use Muse again）。"""
+        if body is None:
+            try:
+                body = self.page.js("document.body ? document.body.innerText.slice(0,1200) : ''") or ""
+            except Exception:
+                body = ""
+        low = body.lower()
+        return (
+            "muse is disconnected" in low
+            or "we disconnected muse" in low
+            or "to use muse again" in low
+        )
 
     def close_current_page(self):
         """显式释放当前线程所持有的页面和隔离上下文。"""
@@ -1589,6 +1607,8 @@ class MuseEngine:
             "return JSON.stringify({x:Math.round(r.left+r.width/2),"
             "y:Math.round(r.top+r.height/2)});})()")
         if not rect:
+            if self._page_disabled_workspace():
+                raise MuseAuthError("账号工作区已被 muse.ai 停用 (Muse is disconnected)，请在官网查看账号状态")
             raise MuseGenerationError("找不到聊天输入框；请检查页面加载、服务器网络和账号代理，未确认会话失效")
         c = json.loads(rect)
         for t in ("mousePressed", "mouseReleased"):
@@ -2131,22 +2151,26 @@ class MuseEngine:
         r"(?:your |the |our )?(?:weekly|7[- ]day) (?:video|media)(?: generation)? (?:limit|quota)\b|"
         r"\b(?:weekly|7[- ]day) (?:video|media)(?: generation)? (?:limit|quota)\s+"
         r"(?:(?:is|has been)\s+)?(?:exhausted|reached|exceeded|used up|depleted)\b|"
-        r"(?:本周|每周|(?:过去|最近|滚动)?\s*7\s*天)(?:的)?(?:视频|媒体)(?:生成)?(?:次数|额度|配额|限额)?"
-        r"(?:已(?:经)?(?:耗尽|用完|用尽|达(?:到)?(?:了)?上限)|耗尽|用尽)|"
-        r"已(?:经)?达(?:到)?(?:了)?(?:本周|每周|滚动\s*7\s*天)(?:的)?(?:视频|媒体)(?:生成)?(?:次数|额度)?(?:上限|限额)",
+        r"(?:本周|每周|(?:过去|最近|近|滚动)?\s*7\s*天)(?:的)?(?:视频|媒体)(?:生成)?(?:次数|额度|配额|限额)?"
+        r"(?:已(?:经)?(?:耗尽|用完|用尽|达(?:到)?(?:了)?(?:上限|限额))|耗尽|用尽)|"
+        r"(?:视频|内置视频|媒体)(?:通道|生成)[^。！？!?\n]{0,16}(?:本周|每周|(?:过去|最近|近|滚动)?\s*7\s*天)"
+        r"[^。！？!?\n]{0,16}(?:限额|上限|额度|配额)[^。！？!?\n]{0,8}(?:已(?:经)?(?:达到?|耗尽|用完|用尽|已满)|达到?|耗尽|用完|用尽)|"
+        r"已(?:经)?达(?:到)?(?:了)?(?:本周|每周|(?:过去|最近|近|滚动)\s*7\s*天)(?:的)?(?:视频|媒体)(?:生成)?(?:次数|额度)?(?:上限|限额)",
         re.I,
     )
     _QUOTA_EXHAUSTED_RE = re.compile(
-        r"(?:滚动\s*(?:24\s*小时|7\s*天)[^。！？!?\n]{0,40}(?:已耗尽|耗尽|已用完|用完|用尽|已达(?:到)?[^。！？!?\n]{0,16}上限|达到上限|达上限|上限|已满|不足|限额|耗尽周期|同一额度周期|没法|无法|不能|没能|恢复后)|"
-        r"(?:视频|内置视频|图片|媒体|生成)?(?:通道|额度|配额|限额|积分)[^。！？!?\n]{0,24}(?:已耗尽|已用完|用尽|已达(?:到)?[^。！？!?\n]{0,16}上限|达到上限|达上限|已满|不足|仍在耗尽周期)|"
-        r"(?:等)?额度恢复后[^。！？!?\n]{0,20}(?:生成|交付|重试|处理)|"
-        r"(?:今日|今天|24\s*小时|每日|每天|过去\s*7\s*天|最近\s*7\s*天|近\s*7\s*天|7\s*天|本周|每周|一周)[^。！？!?\n]{0,20}(?:视频|图片|媒体|生成)?(?:额度|配额|次数|限额|limit)[^。！？!?\n]{0,16}(?:耗尽|用完|已达|达到|上限|已满|不足|reached|exhausted|exceeded)|"
+        r"(?:滚动\s*(?:24\s*小时|7\s*天)[^。！？!?\n]{0,40}(?:已耗尽|耗尽|已用完|用完|用尽|已达(?:到)?[^。！？!?\n]{0,16}(?:上限|限额)|达到(?:上限|限额)|达(?:上限|限额)|上限|已满|不足|限额|耗尽周期|同一额度周期|没法|无法|不能|没能|恢复后)|"
+        r"(?:视频|内置视频|图片|媒体|生成)?(?:通道|额度|配额|限额|积分)[^。！？!?\n]{0,24}(?:已耗尽|已用完|用尽|已达(?:到)?[^。！？!?\n]{0,16}(?:上限|限额)|达到(?:上限|限额)|达(?:上限|限额)|已满|不足|仍在耗尽周期)|"
+        r"(?:视频|内置视频|图片|媒体)(?:通道|生成)[^。！？!?\n]{0,24}(?:限额|上限)[^。！？!?\n]{0,8}(?:已(?:经)?(?:达到?|耗尽|用完|用尽|已满)|达到?|耗尽|用完|用尽)|"
+        r"(?:等)?(?:额度|限额)恢复后[^。！？!?\n]{0,20}(?:生成|交付|重试|处理)|"
+        r"(?:今日|今天|24\s*小时|每日|每天|每小?时|(?:最近|过去|近|滚动)\s*(?<![0-9])[1一]\s*个?小时|过去\s*7\s*天|最近\s*7\s*天|近\s*7\s*天|7\s*天|本周|每周|一周)[^。！？!?\n]{0,20}(?:视频|图片|媒体|生成)?(?:额度|配额|次数|限额|上限|limit)[^。！？!?\n]{0,16}(?:耗尽|用完|已达|达到|上限|限额|已满|不足|reached|exhausted|exceeded)|"
+        r"已(?:经)?达(?:到)?(?:了)?(?:每小?时|(?:最近|过去|近|滚动)\s*(?<![0-9])[1一]\s*个?小时)(?:的)?(?:视频|图片|媒体)(?:通道|生成)?(?:次数|额度|配额)?(?:上限|限额)|"
         r"返回了?限额|仍在耗尽周期|仍在同一额度周期|没有重复探额度|不再重复探额度|"
-        r"(?:rolling\s*(?:24[\s-]*h(?:our)?|7[\s-]*days?)|past\s*7\s*days?|last\s*7\s*days?|daily|weekly|24[\s-]*h(?:our)?|7[\s-]*days?)\s*(?:video\s*)?(?:quota|limit|allowance|credits?)\s*(?:is\s*|has\s*been\s*)?(?:exhausted|reached|used\s*up|exceeded|depleted)|"
-        r"(?:quota|allowance|credits?)\s*(?:for\s+(?:the\s+)?(?:past|last|rolling)\s*(?:24[\s-]*h(?:ours?)?|7\s*days?)\s*)?(?:is\s*|has\s*been\s*)?(?:exhausted|exceeded|reached|depleted|used\s*up)|"
-        r"(?:(?:video|media|generation|token)\s+)?limit\s+for\s+(?:the\s+)?(?:past|last|rolling)\s*(?:24[\s-]*h(?:ours?)?|7\s*days?)\s*(?:is\s*|has\s*been\s*)?(?:exhausted|exceeded|reached|depleted|used\s*up)|"
+        r"(?:rolling\s*(?:(?:1|one)[\s-]*h(?:our)?|24[\s-]*h(?:our)?|7[\s-]*days?)|past\s*(?:(?:1|one)\s*hour|hour|7\s*days?)|last\s*(?:(?:1|one)\s*hour|hour|7\s*days?)|hourly|daily|weekly|(?:1|one)[\s-]*h(?:our)?|24[\s-]*h(?:our)?|7[\s-]*days?)\s*(?:video\s*)?(?:generation\s*)?(?:quota|limit|allowance|credits?)\s*(?:is\s*|has\s*been\s*)?(?:exhausted|reached|used\s*up|exceeded|depleted)|"
+        r"(?:quota|allowance|credits?)\s*(?:for\s+(?:the\s+)?(?:past|last|rolling)\s*(?:(?:1|one)?\s*hours?|24[\s-]*h(?:ours?)?|7\s*days?)\s*)?(?:is\s*|has\s*been\s*)?(?:exhausted|exceeded|reached|depleted|used\s*up)|"
+        r"(?:(?:video|media|generation|token)\s+)?limit\s+for\s+(?:the\s+)?(?:past|last|rolling)\s*(?:(?:1|one)?\s*hours?|24[\s-]*h(?:ours?)?|7\s*days?)\s*(?:is\s*|has\s*been\s*)?(?:exhausted|exceeded|reached|depleted|used\s*up)|"
         r"(?:video|media|generation|token)\s+limit\s*(?:is\s*|has\s*been\s*)?(?:exhausted|exceeded|reached|depleted|used\s*up)|"
-        r"\b(?:video|media|image)_(?:daily|weekly)_budget_exhausted\b|"
+        r"\b(?:video|media|image)_(?:hourly|daily|weekly)_budget_exhausted\b|"
         r"out\s*of\s*(?:credits?|quota)|\btoken limit (?:reached|exceeded)\b)",
         re.I,
     )
@@ -2155,7 +2179,7 @@ class MuseEngine:
     def _media_quota_exhausted(cls, text: str) -> bool:
         clean = cls._clean_model_text(text, limit=2000)
         if not clean or clean.endswith(("?", "？")) or re.search(
-                r"(?:尚未|仍未|没有|未)(?:达|用完|耗尽)|(?:额度|配额)(?:已经?)?恢复(?!后)|(?:额度|配额)(?:还|仍)?(?:剩余?|可用)|"
+                r"(?:尚未|仍未|没有|未)(?:达|用完|耗尽)|(?:限额|额度|配额|上限)(?:已经?)?恢复(?!后)|(?:限额|额度|配额|上限)(?:还|仍)?(?:剩余?|可用)|"
                 r"\b(?:not|never|haven['’]t|hasn['’]t)\s+(?:yet\s+)?(?:reached|exhausted|exceeded|used up)\b|"
                 r"\b(?:limit|quota)\s+(?:has\s+)?(?:reset|recovered|been restored)\b", clean, re.I):
             return False
@@ -2883,6 +2907,8 @@ class MuseEngine:
             "expression": self._FILE_INPUT_JS, "returnByValue": False})
         object_id = (res.get("result", {}).get("result", {}) or {}).get("objectId")
         if not object_id:
+            if self._page_disabled_workspace():
+                raise MuseAuthError("账号工作区已被 muse.ai 停用 (Muse is disconnected)，请在官网查看账号状态")
             raise MuseGenerationError("找不到上传控件，已停止生成")
         self.page.send("DOM.setFileInputFiles",
                        {"files": paths, "objectId": object_id}, timeout=60)
