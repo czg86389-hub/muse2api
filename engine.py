@@ -2808,7 +2808,7 @@ class MuseEngine:
     _ATTACHED_COUNT_JS = "(function(){" + _COMPOSER_ROOTS_JS + """
         var rx = /remove\\s*attachment|移除附件|删除附件/i;
         var bubble = '[class*=chat-user-bubble], [class*="group/msg"], [class*=hatch-chat-groupable-bubble]';
-        var roots = __composerRoots();
+        var roots = __composerRoots().concat([document]);
         for (var r of roots) {
             var n = Array.from(r.querySelectorAll('button[aria-label]')).filter(function(b){
                 return rx.test(b.getAttribute('aria-label') || '') && !b.closest(bubble);
