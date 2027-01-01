@@ -59,11 +59,14 @@ with tempfile.TemporaryDirectory(prefix="muse-upload-check-", dir=Path.home()) a
         assert page, "fixture Chromium did not start"
         page.send("Page.enable")
         page.send("Runtime.enable")
-        def fixture(legacy=False, history_only=False):
+        def fixture(legacy=False, history_only=False, modern_overlay=False):
             history = '<div class="chat-user-bubble"><button aria-label="Remove attachment"></button><input type="file"><img src="old.png"></div>'
             buttons = "" if history_only else '<button aria-label="Remove attachment"></button>' * 2
             if legacy:
                 composer = '<form>' + buttons + '<div><textarea></textarea><input type="file" multiple><div data-testid="hatch-composer-placeholder-overlay"></div></div></form>'
+            elif modern_overlay:
+                # New Muse layout puts attachment chips outside the overlay's old fallback scope.
+                composer = '<div data-hatch-composer-root><div class="attachments">' + buttons + '</div><div class="layout"><div class="body"><div><textarea></textarea><input id="uploader" type="file" multiple><div data-testid="hatch-composer-placeholder-overlay"></div></div></div></div></div>'
             else:
                 composer = '<section>' + buttons + '<div><textarea></textarea><input id="uploader" type="file" multiple></div></section>'
             html = '<main>' + history + composer + '</main>'
@@ -73,6 +76,12 @@ with tempfile.TemporaryDirectory(prefix="muse-upload-check-", dir=Path.home()) a
         print(json.dumps({"case": "new_no_overlay_no_form", "count": observed}), flush=True)
         assert observed == 2, "new composer attachments not recognized"
         if not args.probe_only:
+            fixture(modern_overlay=True)
+            modern_count = page.js(count_script)
+            modern_diagnostic = page.js(Engine._UPLOAD_DIAGNOSTIC_JS)
+            assert modern_count == 2, "modern composer attachment markers outside the overlay fallback were missed"
+            assert modern_diagnostic["attachmentMarkers"] == 2, modern_diagnostic
+            assert modern_diagnostic["composerFileInputs"] == 1, modern_diagnostic
             fixture(legacy=True)
             assert page.js(count_script) == 2
             fixture(history_only=True)
@@ -90,7 +99,12 @@ with tempfile.TemporaryDirectory(prefix="muse-upload-check-", dir=Path.home()) a
                 "awaitPromise": True, "returnByValue": True})
             assert response["result"]["result"]["value"] == upload.read_text(), response
             assert page.js("document.querySelector('.chat-user-bubble input').files.length") == 0
-            print("PASS: old/new layouts, history exclusion, correct input and actual file bytes", flush=True)
+            diagnostic = page.js(Engine._UPLOAD_DIAGNOSTIC_JS)
+            assert diagnostic["composerRoots"] > 0, diagnostic
+            assert diagnostic["composerFileInputs"] == 1, diagnostic
+            assert diagnostic["selectedFiles"] == 1, diagnostic
+            assert diagnostic["attachmentMarkers"] == 2, diagnostic
+            print("PASS: old/new layouts, history exclusion, upload state diagnostics, actual file bytes", flush=True)
     finally:
         if page:
             try:
