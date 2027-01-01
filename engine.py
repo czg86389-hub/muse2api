@@ -2783,9 +2783,13 @@ class MuseEngine:
     _COMPOSER_ROOTS_JS = """
         function __composerRoots(){
             var ov = document.querySelector('[data-testid="hatch-composer-placeholder-overlay"]');
+            var ta = document.querySelector('textarea');
+            // New Muse layouts keep the file input and attachment chips under this shared root.
+            var modern = (ta && ta.closest('[data-hatch-composer-root]'))
+                || (ov && ov.closest('[data-hatch-composer-root]'));
+            if (modern) return [modern];
             var legacy = ov ? (ov.closest('form') || ov.parentElement.parentElement.parentElement) : null;
             if (legacy) return [legacy];
-            var ta = document.querySelector('textarea');
             if (!ta) return [];
             var form = ta.closest('form');
             if (form) return [form];
@@ -2818,6 +2822,31 @@ class MuseEngine:
         return 0;
     })()"""
 
+    _UPLOAD_DIAGNOSTIC_JS = "(function(){" + _COMPOSER_ROOTS_JS + """
+        var roots = __composerRoots();
+        var inputs = Array.from(document.querySelectorAll('input[type="file"]'));
+        var bubble = '[class*=chat-user-bubble], [class*="group/msg"], [class*=hatch-chat-groupable-bubble]';
+        var scoped = inputs.filter(function(x){
+            return roots.some(function(r){ return r.contains(x); }) && !x.closest(bubble);
+        });
+        var buttons = Array.from(document.querySelectorAll('button[aria-label]')).filter(function(b){
+            return roots.some(function(r){ return r.contains(b); })
+                && !b.closest(bubble)
+                && /remove\\s*attachment|移除附件|删除附件/i.test(b.getAttribute('aria-label') || '');
+        });
+        var alerts = Array.from(document.querySelectorAll('[role="alert"], [role="status"]')).filter(function(el){
+            return roots.some(function(r){ return r.contains(el); }) && !el.closest(bubble);
+        });
+        return {
+            composerRoots: roots.length,
+            pageFileInputs: inputs.length,
+            composerFileInputs: scoped.length,
+            selectedFiles: scoped.reduce(function(n, x){ return n + (x.files ? x.files.length : 0); }, 0),
+            attachmentMarkers: buttons.length,
+            composerAlerts: alerts.length
+        };
+    })()"""
+
     _COMPOSER_ALERT_JS = "(function(){" + _COMPOSER_ROOTS_JS + """
         var rx = /too\\s+large\\s+to\\s+attach|too\\s+large\\s*\\(\\d+\\s*MP\\)|failed\\s+to\\s+attach|file\\s+size\\s+is\\s+limited|video\\s+size\\s+is\\s+limited|couldn['’]t\\s+(?:upload|attach)|unsupported\\s+file\\s+type|图片过大|文件过大|无法附加/i;
         var bubble = '[class*=chat-user-bubble], [class*="group/msg"], [class*=hatch-chat-groupable-bubble]';
@@ -2845,6 +2874,23 @@ class MuseEngine:
         except Exception:
             return ""
         return val.strip() if isinstance(val, str) else ""
+
+    def _upload_diagnostic(self) -> str:
+        """Return non-sensitive DOM counts to explain an unconfirmed upload."""
+        try:
+            data = self.page.js(self._UPLOAD_DIAGNOSTIC_JS)
+        except Exception:
+            return "页面状态不可读取"
+        if not isinstance(data, dict):
+            return "页面状态不可读取"
+        return (
+            f"输入区域={int(data.get('composerRoots') or 0)}, "
+            f"文件控件={int(data.get('composerFileInputs') or 0)}/"
+            f"{int(data.get('pageFileInputs') or 0)}, "
+            f"已选文件={int(data.get('selectedFiles') or 0)}, "
+            f"附件标记={int(data.get('attachmentMarkers') or 0)}, "
+            f"页面提示={int(data.get('composerAlerts') or 0)}"
+        )
 
     def _fit_images_to_inline_budget(
         self, files: list[tuple[int, bytes, str]], upload_dir: str
@@ -2973,8 +3019,10 @@ class MuseEngine:
                             raise MuseGenerationError("附加参考素材失败，已停止生成") from e
                     time.sleep(0.3)
                 else:
+                    diagnostic = self._upload_diagnostic()
                     raise MuseGenerationError(
-                        f"参考素材上传未确认（{attached_count}/{len(file_paths)}），已停止生成")
+                        f"参考素材上传未确认（{attached_count}/{len(file_paths)}），已停止生成；"
+                        f"页面诊断：{diagnostic}")
                 if expected < len(file_paths):
                     time.sleep(0.25)
             time.sleep(0.5)
